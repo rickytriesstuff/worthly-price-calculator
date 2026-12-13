@@ -2,24 +2,25 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
 import * as ImagePicker from 'expo-image-picker';
+import * as Haptics from 'expo-haptics';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import type { ImageResult } from 'expo-image-manipulator';
 import { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
+  Animated,
   Alert,
+  Easing,
   Image,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
-  useColorScheme,
   useWindowDimensions,
   View,
 } from 'react-native';
 import RevenueCatUI, { PAYWALL_RESULT } from 'react-native-purchases-ui';
-import type { PurchasesPackage } from 'react-native-purchases';
 import {
   CURRENCIES,
   convertPrice,
@@ -40,6 +41,7 @@ type Estimate = {
   condition: Condition;
   minPrice: number;
   maxPrice: number;
+  newRetailPrice?: number;
   currency: Currency;
   valueFactors: string[];
   resellTips: string[];
@@ -53,21 +55,23 @@ type ScanRecord = Estimate & {
 };
 
 const HISTORY_KEY = '@worthly/recent-scans';
+const INTRO_SEEN_KEY = '@worthly/intro-seen';
 const CURRENCY_KEY = '@worthly/currency';
 const RATES_KEY = '@worthly/currency-rates';
 const SCAN_USAGE_KEY = '@worthly/daily-scan-usage';
+// Clear the old developer simulation flag when users delete local app data.
 const SIMULATED_PRO_KEY = '@worthly/simulated-pro';
 const FREE_HISTORY_LIMIT = 10;
 const MAX_RETAINED_SCAN_PHOTOS = 10;
 const HISTORY_PAGE_SIZE = 10;
-const FREE_SCANS_PER_DAY = 5;
+const FREE_SCANS_PER_DAY = 3;
 const AI_VALUATION_DISCLAIMER =
   'Valuations are AI-generated estimates for informational purposes only and do not constitute formal appraisals.';
-const REVENUECAT_PLANS = [
-  { productId: 'monthly', label: 'Monthly', billing: 'Auto-renews monthly' },
-  { productId: 'yearly', label: 'Yearly', billing: 'Auto-renews yearly' },
-  { productId: 'lifetime', label: 'Lifetime', billing: 'One-time purchase' },
-] as const;
+const SCAN_STEPS = [
+  'Identifying brand & model…',
+  'Checking brand-new retail price…',
+  'Calculating used resale value…',
+];
 
 type DailyScanUsage = {
   date: string;
@@ -82,27 +86,15 @@ function getLocalDateKey(date = new Date()): string {
 }
 
 const palettes = {
-  light: {
-    background: '#F4F7F3',
-    surface: '#FFFFFF',
-    text: '#18241E',
-    muted: '#68766E',
-    border: '#E1E9E2',
-    accent: '#207451',
-    accentSoft: '#E6F3EB',
-    badge: '#F0F3EF',
-    danger: '#A63F35',
-    dangerSoft: '#FBEDEA',
-  },
   dark: {
-    background: '#0E1712',
-    surface: '#17231C',
-    text: '#F1F6F1',
-    muted: '#A5B3AA',
-    border: '#2A3A30',
-    accent: '#8DD4A9',
-    accentSoft: '#20382A',
-    badge: '#25332A',
+    background: '#060D0A',
+    surface: '#12261D',
+    text: '#F2FFF8',
+    muted: '#9BB8A8',
+    border: '#244234',
+    accent: '#10B981',
+    accentSoft: '#0B2C20',
+    badge: '#163B2B',
     danger: '#FFB4A8',
     dangerSoft: '#402923',
   },
@@ -123,6 +115,10 @@ function isEstimate(value: unknown, currency: Currency): value is Estimate {
     typeof estimate.maxPrice === 'number' &&
     Number.isFinite(estimate.maxPrice) &&
     estimate.maxPrice >= estimate.minPrice &&
+    (estimate.newRetailPrice === undefined ||
+      (typeof estimate.newRetailPrice === 'number' &&
+        Number.isFinite(estimate.newRetailPrice) &&
+        estimate.newRetailPrice >= 0)) &&
     estimate.currency === currency &&
     Array.isArray(estimate.valueFactors) &&
     estimate.valueFactors.length === 3 &&
@@ -138,18 +134,39 @@ function imageDataUri(scan: ScanRecord): string | null {
   return `data:${scan.imageMimeType};base64,${scan.imageBase64}`;
 }
 
-function isPurchaseCancelled(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'userCancelled' in error &&
-    error.userCancelled === true
-  );
+async function compressPhoto(uri: string, originalWidth: number): Promise<ImageResult> {
+  const context = ImageManipulator.manipulate(uri, { maxWidth: 800 });
+  let renderedImage: Awaited<ReturnType<typeof context.renderAsync>> | null = null;
+  try {
+    context.resize({ width: Math.min(originalWidth || 800, 800) });
+    renderedImage = await context.renderAsync();
+    return await renderedImage.saveAsync({
+      format: SaveFormat.JPEG,
+      compress: 0.7,
+      base64: true,
+    });
+  } finally {
+    renderedImage?.release();
+    context.release();
+  }
+}
+
+export async function showPaywallIfNeeded(): Promise<boolean> {
+  const result = await RevenueCatUI.presentPaywallIfNeeded({
+    requiredEntitlementIdentifier: WORTHLY_PRO_ENTITLEMENT,
+  });
+  switch (result) {
+    case PAYWALL_RESULT.PURCHASED:
+    case PAYWALL_RESULT.RESTORED:
+    case PAYWALL_RESULT.NOT_PRESENTED:
+      return true;
+    default:
+      return false;
+  }
 }
 
 export default function App() {
-  const colorScheme = useColorScheme();
-  const colors = palettes[colorScheme === 'dark' ? 'dark' : 'light'];
+  const colors = palettes.dark;
   const { width } = useWindowDimensions();
   const isWide = width >= 720;
   const [currency, setCurrency] = useState<Currency>('USD');
@@ -160,6 +177,9 @@ export default function App() {
   const [currentScan, setCurrentScan] = useState<ScanRecord | null>(null);
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [activeScreen, setActiveScreen] = useState<'scanner' | 'history'>('scanner');
+  const [welcomeVisible, setWelcomeVisible] = useState(false);
+  const [scanStep, setScanStep] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [historyMessage, setHistoryMessage] = useState<string | null>(null);
   const [ratesMessage, setRatesMessage] = useState<string | null>(null);
@@ -169,38 +189,46 @@ export default function App() {
     count: 0,
   });
   const [today, setToday] = useState(getLocalDateKey());
-  const [simulatedPro, setSimulatedPro] = useState(false);
   const [storageReady, setStorageReady] = useState(false);
   const [settingsVisible, setSettingsVisible] = useState(false);
   const [currencyPickerVisible, setCurrencyPickerVisible] = useState(false);
-  const [paywallVisible, setPaywallVisible] = useState(false);
   const [currencySearch, setCurrencySearch] = useState('');
-  const [purchasingPackageId, setPurchasingPackageId] = useState<string | null>(null);
   const scanLock = useRef(false);
+  const [scanLine] = useState(() => new Animated.Value(0));
+  const [scanPulse] = useState(() => new Animated.Value(0));
+  const [demoScanProgress] = useState(() => new Animated.Value(0));
+  const [welcomeMotion] = useState(() => new Animated.Value(0));
+  const [resultMotion] = useState(() => new Animated.Value(0));
+  const [welcomeCtaScale] = useState(() => new Animated.Value(1));
   const {
     customerInfo,
-    offering,
     isConfigured: revenueCatConfigured,
     isLoading: revenueCatLoading,
     error: revenueCatError,
     refreshCustomerInfo,
-    refreshOfferings,
-    purchasePackage: purchaseRevenueCatPackage,
     restorePurchases: restoreRevenueCatPurchases,
   } = useRevenueCat();
   const hasPaidEntitlement = Boolean(customerInfo?.entitlements.active[WORTHLY_PRO_ENTITLEMENT]);
-  const isPro = hasPaidEntitlement || (__DEV__ && simulatedPro);
-  const purchasePlans = REVENUECAT_PLANS.flatMap((plan) => {
-    const packageToPurchase = offering?.availablePackages.find(
-      (candidate) => candidate.product.identifier === plan.productId,
-    );
-    return packageToPurchase ? [{ ...plan, packageToPurchase }] : [];
-  });
+  const isPro = hasPaidEntitlement;
   const scansUsedToday = dailyUsage.date === today ? dailyUsage.count : 0;
   const scansRemaining = Math.max(0, FREE_SCANS_PER_DAY - scansUsedToday);
   const visibleHistory = isPro
     ? history.slice(0, visibleHistoryCount)
     : history.slice(0, FREE_HISTORY_LIMIT);
+  const estimatedValueScore =
+    currentScan?.newRetailPrice
+      ? Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            (((currentScan.minPrice + currentScan.maxPrice) / 2) /
+              currentScan.newRetailPrice) *
+              100,
+          ),
+        ),
+      )
+      : null;
   useEffect(() => {
     let isMounted = true;
     const timer = setInterval(() => setToday(getLocalDateKey()), 60_000);
@@ -213,7 +241,7 @@ export default function App() {
           CURRENCY_KEY,
           RATES_KEY,
           SCAN_USAGE_KEY,
-          SIMULATED_PRO_KEY,
+          INTRO_SEEN_KEY,
         ]);
         stored = new Map(values);
       } catch (error) {
@@ -306,7 +334,9 @@ export default function App() {
         setDailyUsage({ date: currentDate, count: 0 });
       }
 
-      setSimulatedPro(stored.get(SIMULATED_PRO_KEY) === 'true');
+      if (stored.get(INTRO_SEEN_KEY) !== 'true') {
+        setWelcomeVisible(true);
+      }
       setStorageReady(true);
 
       try {
@@ -345,6 +375,121 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!welcomeVisible && (activeScreen !== 'scanner' || currentScan || isAnalyzing)) {
+      return undefined;
+    }
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(welcomeMotion, {
+          toValue: 1,
+          duration: 1800,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(welcomeMotion, {
+          toValue: 0,
+          duration: 1800,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [activeScreen, currentScan, isAnalyzing, welcomeMotion, welcomeVisible]);
+
+  useEffect(() => {
+    if (!currentScan) return undefined;
+    resultMotion.setValue(0);
+    const animation = Animated.spring(resultMotion, {
+      toValue: 1,
+      damping: 17,
+      stiffness: 140,
+      mass: 0.8,
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [currentScan, resultMotion]);
+
+  useEffect(() => {
+    if (!isAnalyzing) return undefined;
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(scanLine, {
+          toValue: 1,
+          duration: 1500,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(scanLine, {
+          toValue: 0,
+          duration: 1500,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    animation.start();
+    const ringAnimation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(scanPulse, {
+          toValue: 1,
+          duration: 1200,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(scanPulse, {
+          toValue: 0,
+          duration: 1200,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    ringAnimation.start();
+    const stepTimer = setInterval(
+      () => setScanStep((step) => Math.min(step + 1, SCAN_STEPS.length - 1)),
+      2400,
+    );
+    const hapticTimer =
+      process.env.EXPO_OS === 'web'
+        ? null
+        : setInterval(() => void Haptics.selectionAsync(), 1900);
+    return () => {
+      animation.stop();
+      ringAnimation.stop();
+      clearInterval(stepTimer);
+      if (hapticTimer) clearInterval(hapticTimer);
+      scanLine.setValue(0);
+      scanPulse.setValue(0);
+    };
+  }, [isAnalyzing, scanLine, scanPulse]);
+
+  useEffect(() => {
+    if (activeScreen !== 'scanner' || currentScan || isAnalyzing) return undefined;
+    demoScanProgress.setValue(0);
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(demoScanProgress, {
+          toValue: 1,
+          duration: 1900,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.delay(650),
+        Animated.timing(demoScanProgress, {
+          toValue: 0,
+          duration: 0,
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [activeScreen, currentScan, demoScanProgress, isAnalyzing]);
+
+  useEffect(() => {
     if (!storageReady || dailyUsage.date === today) return;
     const resetUsage = { date: today, count: 0 };
     void AsyncStorage.setItem(SCAN_USAGE_KEY, JSON.stringify(resetUsage))
@@ -372,25 +517,51 @@ export default function App() {
     return result;
   }
 
+  async function requireProAccess(): Promise<boolean> {
+    if (!revenueCatConfigured) {
+      Alert.alert(
+        'Paywall unavailable',
+        revenueCatError ?? 'RevenueCat is not configured for this build.',
+      );
+      return false;
+    }
+    try {
+      const accessAllowed = await showPaywallIfNeeded();
+      if (!accessAllowed) return false;
+      const updatedInfo = await refreshCustomerInfo();
+      return Boolean(updatedInfo.entitlements.active[WORTHLY_PRO_ENTITLEMENT]);
+    } catch (error) {
+      Alert.alert(
+        'Could not verify Worthly Pro',
+        error instanceof Error ? error.message : 'Please try again later.',
+      );
+      return false;
+    }
+  }
+
   async function chooseImage(source: 'camera' | 'library') {
     if (scanLock.current) return;
     scanLock.current = true;
     setErrorMessage(null);
     setHistoryMessage(null);
+    let hasProAccess = isPro;
     try {
+      if (process.env.EXPO_OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
       if (!storageReady) {
         throw new Error('Worthly is still loading your saved settings. Please try again in a moment.');
       }
-      if (!isPro && usageMessage) {
+      if (!hasProAccess && usageMessage) {
         throw new Error('The daily scan limit could not be saved. Check your device storage before scanning again.');
       }
       const currentUsage = dailyUsage.date === getLocalDateKey() ? dailyUsage.count : 0;
-      if (!isPro && currentUsage >= FREE_SCANS_PER_DAY) {
+      if (!hasProAccess && currentUsage >= FREE_SCANS_PER_DAY) {
         if (revenueCatLoading) {
           throw new Error('Checking your Worthly Pro access. Please try again in a moment.');
         }
-        setPaywallVisible(true);
-        return;
+        hasProAccess = await requireProAccess();
+        if (!hasProAccess) return;
       }
 
       if (source === 'camera' && process.env.EXPO_OS !== 'web') {
@@ -403,8 +574,6 @@ export default function App() {
       const options: ImagePicker.ImagePickerOptions = {
         mediaTypes: ['images'],
         allowsEditing: false,
-        quality: 0.6,
-        base64: true,
       };
       const result =
         source === 'camera'
@@ -413,28 +582,37 @@ export default function App() {
       if (result.canceled) return;
 
       const asset = result.assets[0];
-      if (!asset.base64) {
-        throw new Error('Could not read the selected photo. Please choose another image.');
+      const compressed = await compressPhoto(asset.uri, asset.width || 800);
+      if (!compressed.base64) {
+        throw new Error('Could not process the selected photo. Please choose another image.');
       }
-      const mimeType = asset.mimeType || 'image/jpeg';
-      const uri = `data:${mimeType};base64,${asset.base64}`;
-      setSelectedImage(uri);
+      const mimeType = 'image/jpeg';
+      setSelectedImage(compressed.uri);
       setCurrentScan(null);
+      setActiveScreen('scanner');
+      setScanStep(0);
       setIsAnalyzing(true);
 
-      const estimate = await analyzeImage(asset.base64, mimeType);
+      const estimate = await analyzeImage(compressed.base64, mimeType);
       const scanDate = getLocalDateKey();
       const currentCount = dailyUsage.date === scanDate ? dailyUsage.count : 0;
-      if (!isPro && currentCount >= FREE_SCANS_PER_DAY) {
+      if (!hasProAccess && currentCount >= FREE_SCANS_PER_DAY) {
         if (revenueCatLoading) {
           throw new Error('Checking your Worthly Pro access. Please try again in a moment.');
         }
-        setCurrentScan(null);
-        setSelectedImage(null);
-        setPaywallVisible(true);
-        return;
+        hasProAccess = await requireProAccess();
+        if (!hasProAccess) {
+          setCurrentScan(null);
+          setSelectedImage(null);
+          return;
+        }
       }
-      if (!isPro) {
+      if (!hasProAccess) {
+        if (currentCount >= FREE_SCANS_PER_DAY) {
+          setCurrentScan(null);
+          setSelectedImage(null);
+          return;
+        }
         const updatedUsage = { date: scanDate, count: currentCount + 1 };
         await AsyncStorage.setItem(SCAN_USAGE_KEY, JSON.stringify(updatedUsage));
         setDailyUsage(updatedUsage);
@@ -444,7 +622,7 @@ export default function App() {
         ...estimate,
         id: `${Date.now()}`,
         scannedAt: new Date().toISOString(),
-        imageBase64: asset.base64,
+        imageBase64: compressed.base64,
         imageMimeType: mimeType,
       };
       const updatedHistory = [scan, ...history].map((record, index) => ({
@@ -453,6 +631,9 @@ export default function App() {
       }));
       setCurrentScan(scan);
       setHistory(updatedHistory);
+      if (process.env.EXPO_OS !== 'web') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
       setVisibleHistoryCount((count) => Math.max(count, HISTORY_PAGE_SIZE));
       try {
         await AsyncStorage.setItem(HISTORY_KEY, JSON.stringify(updatedHistory));
@@ -497,18 +678,6 @@ export default function App() {
     }
   }
 
-  async function setDeveloperPro(enabled: boolean) {
-    try {
-      await AsyncStorage.setItem(SIMULATED_PRO_KEY, `${enabled}`);
-      setSimulatedPro(enabled);
-    } catch (error) {
-      Alert.alert(
-        'Could not save test setting',
-        error instanceof Error ? error.message : 'Please try again.',
-      );
-    }
-  }
-
   async function openExternalUrl(url: string) {
     try {
       await Linking.openURL(url);
@@ -542,61 +711,18 @@ export default function App() {
     }
   }
 
-  async function purchaseSelectedPackage(
-    packageToPurchase: PurchasesPackage,
-    planLabel: string,
-  ) {
-    if (!revenueCatConfigured) {
-      Alert.alert('Purchases unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
-      return;
-    }
-    setPurchasingPackageId(packageToPurchase.identifier);
-    try {
-      const updatedInfo = await purchaseRevenueCatPackage(packageToPurchase);
-      if (updatedInfo.entitlements.active[WORTHLY_PRO_ENTITLEMENT]) {
-        setPaywallVisible(false);
-        Alert.alert('Worthly Pro is active', `${planLabel} access has been activated.`);
-      } else {
-        Alert.alert(
-          'Purchase pending',
-          'The store has not activated Worthly Pro yet. Check your store account or try restoring purchases.',
-        );
-      }
-    } catch (error) {
-      if (!isPurchaseCancelled(error)) {
-        Alert.alert(
-          'Purchase failed',
-          error instanceof Error ? error.message : 'The purchase could not be completed.',
-        );
-      }
-    } finally {
-      setPurchasingPackageId(null);
-    }
-  }
-
   async function presentRevenueCatPaywall() {
     if (!revenueCatConfigured) {
       Alert.alert('Paywall unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
       return;
     }
     try {
-      const currentOffering = offering ?? (await refreshOfferings());
-      if (!currentOffering) {
-        Alert.alert(
-          'No paywall available',
-          'Create a current Offering and publish a RevenueCat Paywall in your RevenueCat dashboard.',
-        );
-        return;
-      }
-      const result = await RevenueCatUI.presentPaywall({
-        offering: currentOffering,
-        displayCloseButton: true,
-      });
+      const result = await RevenueCatUI.presentPaywall();
       if (result === PAYWALL_RESULT.PURCHASED || result === PAYWALL_RESULT.RESTORED) {
         try {
           const updatedInfo = await refreshCustomerInfo();
           if (updatedInfo.entitlements.active[WORTHLY_PRO_ENTITLEMENT]) {
-            setPaywallVisible(false);
+            return;
           }
         } catch (error) {
           Alert.alert(
@@ -607,7 +733,7 @@ export default function App() {
       } else if (result === PAYWALL_RESULT.ERROR || result === PAYWALL_RESULT.NOT_PRESENTED) {
         Alert.alert(
           'Paywall could not be shown',
-          'Check that the RevenueCat Offering has a published Paywall and available products.',
+          'Check that the current RevenueCat Offering has a published Paywall and available products.',
         );
       }
     } catch (error) {
@@ -637,7 +763,7 @@ export default function App() {
   function confirmDeleteAllData() {
     Alert.alert(
       'Delete all local data?',
-      'This permanently deletes saved scan history, photos, currency preferences, daily scan usage, and test-mode settings from this device.',
+      'This permanently deletes saved scan history, photos, currency preferences, and daily scan usage from this device.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -662,7 +788,6 @@ export default function App() {
                 setRates({ USD: 1 });
                 setRatesUpdatedAt(null);
                 setDailyUsage(resetUsage);
-                setSimulatedPro(false);
                 setUsageMessage(null);
                 setHistoryMessage(null);
                 setRatesMessage(null);
@@ -695,6 +820,7 @@ export default function App() {
   function startAnotherScan() {
     setCurrentScan(null);
     setSelectedImage(null);
+    setActiveScreen('scanner');
     setErrorMessage(null);
     setHistoryMessage(null);
   }
@@ -702,23 +828,39 @@ export default function App() {
   function viewPastScan(scan: ScanRecord) {
     setCurrentScan(scan);
     setSelectedImage(imageDataUri(scan));
+    setActiveScreen('scanner');
     setErrorMessage(null);
     setHistoryMessage(null);
   }
 
+  async function dismissWelcome() {
+    try {
+      await AsyncStorage.setItem(INTRO_SEEN_KEY, 'true');
+    } catch (error) {
+      Alert.alert(
+        'Could not save intro preference',
+        error instanceof Error ? error.message : 'The intro may appear again next time.',
+      );
+    }
+    if (process.env.EXPO_OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    }
+    setWelcomeVisible(false);
+  }
+
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
-      <StatusBar style={colorScheme === 'dark' ? 'light' : 'dark'} />
+      <StatusBar style="light" />
       <ScrollView contentContainerStyle={styles.scrollContent}>
         <View style={styles.page}>
-          <View style={styles.topBar}>
+          <View style={[styles.topBar, styles.glassBar, { borderColor: colors.border }]}>
             <View style={styles.brand}>
               <View style={[styles.brandMark, { backgroundColor: colors.accent }]}>
                 <Text style={styles.brandMarkText}>W</Text>
               </View>
               <View>
                 <Text style={[styles.brandName, { color: colors.text }]}>Worthly</Text>
-                <Text style={[styles.brandSubtitle, { color: colors.muted }]}>Price Calculator</Text>
+                <Text style={[styles.brandSubtitle, { color: colors.muted }]}>VALUE SCANNER</Text>
               </View>
             </View>
             <View style={styles.headerActions}>
@@ -726,11 +868,34 @@ export default function App() {
                 accessibilityRole="button"
                 accessibilityLabel={`Choose currency, currently ${currency}`}
                 onPress={() => setCurrencyPickerVisible(true)}
-                style={[styles.headerButton, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                style={[styles.headerButton, styles.headerPill, { backgroundColor: colors.surface, borderColor: colors.border }]}
               >
                 <Text style={[styles.headerButtonText, { color: colors.text }]}>
                   {getCurrencySymbol(currency)} {currency}
                 </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Open scan history, ${history.length} saved scans`}
+                onPress={() => {
+                  if (activeScreen === 'history') {
+                    setActiveScreen('scanner');
+                  } else {
+                    if (!isAnalyzing) {
+                      setCurrentScan(null);
+                      setSelectedImage(null);
+                    }
+                    setActiveScreen('history');
+                  }
+                }}
+                style={[styles.settingsButton, { backgroundColor: colors.surface, borderColor: colors.border }]}
+              >
+                <Text style={[styles.settingsButtonText, { color: colors.text }]}>◷</Text>
+                {history.length > 0 ? (
+                  <View style={styles.historyBadge}>
+                    <Text style={styles.historyBadgeText}>{history.length > 99 ? '99+' : history.length}</Text>
+                  </View>
+                ) : null}
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -743,54 +908,168 @@ export default function App() {
             </View>
           </View>
 
-          {currentScan ? (
+          {isAnalyzing ? (
+            <View style={styles.scanningScreen}>
+              <View style={styles.scanningHeading}>
+                <Text style={[styles.kicker, { color: colors.accent }]}>WORTHLY AI</Text>
+                <Text style={[styles.pageTitle, styles.scanTitle, { color: colors.text }]}>Reading the details</Text>
+                <Text style={[styles.pageDescription, { color: colors.muted }]}>
+                  A closer look at condition, retail, and resale.
+                </Text>
+              </View>
+              <View style={styles.scanImageFrame}>
+                {selectedImage ? (
+                  <Image
+                    accessibilityLabel="Photo being analyzed"
+                    source={{ uri: selectedImage }}
+                    style={styles.scanPreview}
+                    resizeMode="cover"
+                  />
+                ) : null}
+                <Animated.View
+                  style={[
+                    styles.scanRingOuter,
+                    {
+                      transform: [
+                        {
+                          scale: scanPulse.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [0.94, 1.06],
+                          }),
+                        },
+                      ],
+                      opacity: scanPulse.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.48, 1],
+                      }),
+                    },
+                  ]}
+                />
+                <Animated.View
+                  style={[
+                    styles.scanRingInner,
+                    {
+                      transform: [
+                        {
+                          scale: scanPulse.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [1.06, 0.94],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
+                />
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.scanLaser,
+                    {
+                      transform: [
+                        {
+                          translateY: scanLine.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [-130, 130],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
+                />
+                <View style={[styles.scanCorner, styles.scanCornerTopLeft]} />
+                <View style={[styles.scanCorner, styles.scanCornerTopRight]} />
+                <View style={[styles.scanCorner, styles.scanCornerBottomLeft]} />
+                <View style={[styles.scanCorner, styles.scanCornerBottomRight]} />
+              </View>
+              <View style={styles.scanStatusList}>
+                {SCAN_STEPS.map((step, index) => (
+                  <View key={step} style={styles.scanStatusRow}>
+                    <View style={[styles.scanStatusDot, index <= scanStep && styles.scanStatusDotActive]} />
+                    <Text style={[styles.scanStatusText, { color: index <= scanStep ? colors.text : colors.muted }]}>
+                      {step}
+                    </Text>
+                    {index < scanStep ? <Text style={styles.scanStatusCheck}>✓</Text> : null}
+                  </View>
+                ))}
+              </View>
+              {errorMessage ? (
+                <View style={[styles.messageCard, { backgroundColor: colors.dangerSoft }]}>
+                  <Text style={[styles.messageText, { color: colors.danger }]}>{errorMessage}</Text>
+                  <Pressable accessibilityRole="button" onPress={startAnotherScan}>
+                    <Text style={[styles.settingsActionText, { color: colors.accent }]}>Back to scanner</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          ) : currentScan ? (
             <View style={styles.resultPage}>
               <Pressable onPress={startAnotherScan} style={styles.backLink}>
-                <Text style={[styles.backLinkText, { color: colors.accent }]}>‹  Back to Worthly</Text>
+                <Text style={[styles.backLinkText, { color: colors.accent }]}>‹  Back to scanner</Text>
               </Pressable>
-              <Text style={[styles.pageTitle, { color: colors.text }]}>Your estimate</Text>
+              <Text style={[styles.pageTitle, { color: colors.text }]}>Your valuation</Text>
               <Text style={[styles.pageDescription, { color: colors.muted }]}>
-                A helpful starting point for your next sale.
+                A confident starting point for your next move.
               </Text>
               <View style={[styles.resultLayout, isWide && styles.resultLayoutWide]}>
                 {selectedImage ? (
                   <Image
                     accessibilityLabel={`Photo of ${currentScan.itemName}`}
                     source={{ uri: selectedImage }}
-                    style={{
-                      width: isWide ? '42%' : '100%',
-                      height: isWide ? 430 : 260,
-                      minHeight: isWide ? 430 : undefined,
-                      borderRadius: 22,
-                      backgroundColor: '#E7ECE8',
-                    }}
+                    style={[styles.resultPhoto, isWide && { width: '42%', height: 430 }]}
                     resizeMode="cover"
                   />
                 ) : null}
-                <View style={[styles.resultCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <Animated.View
+                  style={[
+                    styles.resultCard,
+                    { backgroundColor: colors.surface, borderColor: colors.border },
+                    {
+                      opacity: resultMotion,
+                      transform: [
+                        {
+                          translateY: resultMotion.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [16, 0],
+                          }),
+                        },
+                        {
+                          scale: resultMotion.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [0.98, 1],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
+                >
                   <View style={styles.resultCardTop}>
-                    <Text style={[styles.eyebrow, { color: colors.muted }]}>ESTIMATED RESALE VALUE</Text>
+                    <Text style={[styles.eyebrow, { color: colors.muted }]}>ESTIMATED USED / RESALE</Text>
                     <Text style={[styles.priceRange, { color: colors.text }]}>
                       {displayPrice(currentScan.minPrice, currentScan.currency)} –{' '}
                       {displayPrice(currentScan.maxPrice, currentScan.currency)}
                     </Text>
+                    <View style={styles.newRetailCard}>
+                      <View>
+                        <Text style={[styles.eyebrow, { color: colors.muted }]}>BRAND-NEW RETAIL ESTIMATE</Text>
+                        <Text style={[styles.newRetailPrice, { color: colors.accent }]}>
+                          {currentScan.newRetailPrice === undefined
+                            ? 'Not returned by the valuation service yet'
+                            : displayPrice(currentScan.newRetailPrice, currentScan.currency)}
+                        </Text>
+                      </View>
+                      <View style={styles.valueScore}>
+                        <Text style={styles.valueScoreNumber}>{estimatedValueScore ?? '—'}</Text>
+                        <Text style={styles.valueScoreLabel}>
+                          {estimatedValueScore === null ? 'SCORE' : 'VALUE'}
+                        </Text>
+                      </View>
+                    </View>
                     {ratesMessage ? (
                       <Text style={[styles.inlineNote, { color: colors.muted }]}>{ratesMessage}</Text>
                     ) : null}
                     <View style={styles.itemHeading}>
                       <Text style={[styles.itemName, { color: colors.text }]}>{currentScan.itemName}</Text>
-                      <Text
-                        style={[
-                          styles.conditionBadge,
-                          {
-                            backgroundColor: colors.badge,
-                            color:
-                              currentScan.condition === 'New' || currentScan.condition === 'Like New'
-                                ? colors.accent
-                                : colors.muted,
-                          },
-                        ]}
-                      >
+                      <Text style={[styles.conditionBadge, { backgroundColor: colors.badge, color: colors.accent }]}>
                         {currentScan.condition}
                       </Text>
                     </View>
@@ -810,9 +1089,7 @@ export default function App() {
                       <Text style={[styles.bodyText, { color: colors.muted }]}>{tip}</Text>
                     </View>
                   ))}
-                  <Text style={[styles.disclaimer, { color: colors.muted }]}>
-                    {AI_VALUATION_DISCLAIMER}
-                  </Text>
+                  <Text style={[styles.disclaimer, { color: colors.muted }]}>{AI_VALUATION_DISCLAIMER}</Text>
                   <Pressable
                     accessibilityRole="button"
                     onPress={startAnotherScan}
@@ -820,196 +1097,280 @@ export default function App() {
                   >
                     <Text style={styles.primaryButtonText}>Scan Another Item</Text>
                   </Pressable>
-                </View>
+                </Animated.View>
               </View>
             </View>
-          ) : (
-            <View style={styles.home}>
-              <View style={styles.intro}>
-                <Text style={[styles.kicker, { color: colors.accent }]}>THE SMARTER WAY TO SELL</Text>
-                <Text style={[styles.pageTitle, { color: colors.text }]}>
-                  Know what it’s{'\n'}worth.
-                </Text>
-                <Text style={[styles.pageDescription, { color: colors.muted }]}>
-                  Snap a photo and get a thoughtful resale estimate in seconds.
-                </Text>
+          ) : activeScreen === 'history' ? (
+            <View style={styles.historyScreen}>
+              <View style={styles.historyScreenHeading}>
+                <View>
+                  <Text style={[styles.kicker, { color: colors.accent }]}>YOUR COLLECTION</Text>
+                  <Text style={[styles.pageTitle, { color: colors.text }]}>Scan history</Text>
+                  <Text style={[styles.pageDescription, { color: colors.muted }]}>
+                    Every estimate, saved on this device.
+                  </Text>
+                </View>
+                <Text style={[styles.historyScreenCount, { color: colors.accent }]}>{history.length}</Text>
               </View>
-
+              {historyMessage ? (
+                <Text style={[styles.historyMessage, { color: colors.danger }]}>{historyMessage}</Text>
+              ) : null}
+              {!isPro && history.length > FREE_HISTORY_LIMIT ? (
+                <View style={[styles.historyUpgrade, { backgroundColor: colors.accentSoft }]}>
+                  <Text style={[styles.bodyText, { color: colors.text }]}>
+                    Showing your latest {FREE_HISTORY_LIMIT} scans. Worthly Pro unlocks your full history.
+                  </Text>
+                  <Pressable accessibilityRole="button" onPress={() => void requireProAccess()}>
+                    <Text style={[styles.upgradeButtonText, { color: colors.accent }]}>Unlock full history</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+              {visibleHistory.length > 0 ? (
+                <View style={styles.historyList}>
+                  {visibleHistory.map((scan) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      key={scan.id}
+                      onPress={() => viewPastScan(scan)}
+                      style={[styles.historyItem, styles.historyGlassCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                    >
+                      {scan.imageBase64 ? (
+                        <Image
+                          accessibilityLabel={`Photo of ${scan.itemName}`}
+                          source={{ uri: imageDataUri(scan) ?? undefined }}
+                          style={styles.historyImage}
+                        />
+                      ) : (
+                        <View style={[styles.historyImagePlaceholder, { backgroundColor: colors.accentSoft }]}>
+                          <Text style={[styles.historyImagePlaceholderText, { color: colors.accent }]}>W</Text>
+                        </View>
+                      )}
+                      <View style={styles.historyItemCopy}>
+                        <Text numberOfLines={1} style={[styles.historyItemName, { color: colors.text }]}>
+                          {scan.itemName}
+                        </Text>
+                        <Text style={[styles.historyItemMeta, { color: colors.muted }]}>
+                          {scan.condition} · {new Date(scan.scannedAt).toLocaleDateString()}
+                        </Text>
+                        <Text style={[styles.historyItemMeta, { color: colors.muted }]}>
+                          Used {displayPrice(scan.minPrice, scan.currency)}–{displayPrice(scan.maxPrice, scan.currency)}
+                          {scan.newRetailPrice !== undefined
+                            ? ` · New ${displayPrice(scan.newRetailPrice, scan.currency)}`
+                            : ''}
+                        </Text>
+                      </View>
+                      <Text style={[styles.historyArrow, { color: colors.accent }]}>›</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : (
+                <View style={[styles.emptyHistory, { borderColor: colors.border }]}>
+                  <View style={[styles.emptyIcon, { backgroundColor: colors.accentSoft }]}>
+                    <Text style={[styles.emptyIconText, { color: colors.accent }]}>✦</Text>
+                  </View>
+                  <View>
+                    <Text style={[styles.emptyTitle, { color: colors.text }]}>Your scans live here</Text>
+                    <Text style={[styles.bodyText, { color: colors.muted }]}>
+                      Estimates you create will be saved on this device.
+                    </Text>
+                  </View>
+                </View>
+              )}
+              {isPro && history.length > visibleHistory.length ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setVisibleHistoryCount((count) => count + HISTORY_PAGE_SIZE)}
+                  style={[styles.loadOlderButton, { borderColor: colors.border }]}
+                >
+                  <Text style={[styles.settingsActionText, { color: colors.accent }]}>Load older scans</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={startAnotherScan}
+                style={[styles.primaryButton, { backgroundColor: colors.accent }]}
+              >
+                <Text style={styles.primaryButtonText}>Back to Scanner</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.scannerHome}>
               <View style={[styles.scanQuotaCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
                 <View style={styles.scanQuotaCopy}>
                   <Text style={[styles.scanQuotaTitle, { color: colors.text }]}>
-                    {isPro ? 'Worthly Pro · Unlimited scans' : `${scansRemaining} of ${FREE_SCANS_PER_DAY} free scans left today`}
+                    {isPro ? 'Worthly Pro · Unlimited' : `${scansRemaining} of ${FREE_SCANS_PER_DAY} free scans left today`}
                   </Text>
-                  <Text style={[styles.scanQuotaSubtitle, { color: colors.muted }]}>
-                    {hasPaidEntitlement
-                      ? 'Your Worthly Pro entitlement is active.'
-                      : simulatedPro && __DEV__
-                        ? 'Developer test-mode Pro access is active.'
-                        : 'Your free scans reset each day.'}
-                  </Text>
+                  <View style={styles.scanProgressTrack}>
+                    <View style={[styles.scanProgressFill, { width: `${isPro ? 100 : ((FREE_SCANS_PER_DAY - scansRemaining) / FREE_SCANS_PER_DAY) * 100}%` }]} />
+                  </View>
                 </View>
                 {!isPro ? (
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => setPaywallVisible(true)}
-                    style={[styles.upgradeButton, { backgroundColor: colors.accentSoft }]}
+                    onPress={() => void presentRevenueCatPaywall()}
+                    style={styles.upgradePill}
                   >
-                    <Text style={[styles.upgradeButtonText, { color: colors.accent }]}>Upgrade</Text>
+                    <Text style={styles.upgradeButtonText}>PRO ↗</Text>
                   </Pressable>
                 ) : null}
               </View>
-              {usageMessage ? (
-                <Text style={[styles.inlineError, { color: colors.danger }]}>{usageMessage}</Text>
+              {!isPro && scansRemaining === 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: true }}
+                  disabled
+                  style={[styles.adPlaceholder, { borderColor: colors.border }]}
+                >
+                  <Text style={styles.adPlaceholderIcon}>▶</Text>
+                  <Text style={[styles.adPlaceholderText, { color: colors.muted }]}>
+                    Watch Short Ad for +1 Free Scan (Coming Soon)
+                  </Text>
+                </Pressable>
               ) : null}
+              {usageMessage ? <Text style={[styles.inlineError, { color: colors.danger }]}>{usageMessage}</Text> : null}
               {ratesMessage ? (
                 <Text style={[styles.inlineNote, { color: colors.muted }]}>{ratesMessage}</Text>
               ) : ratesUpdatedAt ? (
                 <Text style={[styles.inlineNote, { color: colors.muted }]}>
-                  Indicative rates from ExchangeRate-API, updated {ratesUpdatedAt}. Not for transactions.
+                  Indicative rates · updated {ratesUpdatedAt}
                 </Text>
               ) : null}
-
-              <View style={[styles.actions, isWide && styles.actionsWide]}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={isAnalyzing || !storageReady || (!isPro && Boolean(usageMessage))}
-                  onPress={() => void chooseImage('camera')}
-                  style={[
-                    styles.actionCard,
-                    { backgroundColor: colors.accent, borderColor: colors.accent },
-                    isAnalyzing && styles.disabled,
-                  ]}
-                >
-                  <View style={styles.actionIcon}>
-                    <Text style={styles.actionIconText}>⌾</Text>
+              <Text style={styles.demoEyebrow}>FROM PHOTO TO VALUE</Text>
+              <View
+                accessibilityLabel="Animated scan preview: Worthly identifies a vintage camera and estimates new and used prices."
+                style={styles.demoStage}
+              >
+                <View style={styles.demoGlow} />
+                <View style={styles.demoFrame}>
+                  <View style={[styles.viewfinderCorner, styles.cornerTopLeft]} />
+                  <View style={[styles.viewfinderCorner, styles.cornerTopRight]} />
+                  <View style={[styles.viewfinderCorner, styles.cornerBottomLeft]} />
+                  <View style={[styles.viewfinderCorner, styles.cornerBottomRight]} />
+                  <View style={styles.demoCamera}>
+                    <View style={styles.demoCameraTop} />
+                    <View style={styles.demoCameraBody}>
+                      <View style={styles.demoFlash} />
+                      <View style={styles.demoLensOuter}>
+                        <View style={styles.demoLensInner} />
+                      </View>
+                      <View style={styles.demoShutter} />
+                    </View>
                   </View>
-                  <View style={styles.actionCopy}>
-                    <Text style={styles.actionTitle}>Take Photo</Text>
-                    <Text style={styles.actionSubtitle}>Use your camera</Text>
-                  </View>
-                  <Text style={styles.actionArrow}>↗</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={isAnalyzing || !storageReady || (!isPro && Boolean(usageMessage))}
-                  onPress={() => void chooseImage('library')}
-                  style={[
-                    styles.actionCard,
-                    { backgroundColor: colors.surface, borderColor: colors.border },
-                    isAnalyzing && styles.disabled,
-                  ]}
-                >
-                  <View style={[styles.actionIcon, { backgroundColor: colors.accentSoft }]}>
-                    <Text style={[styles.actionIconText, { color: colors.accent }]}>↥</Text>
-                  </View>
-                  <View style={styles.actionCopy}>
-                    <Text style={[styles.actionTitle, { color: colors.text }]}>Upload Photo</Text>
-                    <Text style={[styles.actionSubtitle, { color: colors.muted }]}>Choose from your files</Text>
-                  </View>
-                  <Text style={[styles.actionArrow, { color: colors.muted }]}>↗</Text>
-                </Pressable>
-              </View>
-
-              {isAnalyzing ? (
-                <View style={[styles.loadingCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-                  <ActivityIndicator color={colors.accent} size="large" />
-                  <View style={styles.loadingCopy}>
-                    <Text style={[styles.loadingTitle, { color: colors.text }]}>Taking a closer look…</Text>
-                    <Text style={[styles.bodyText, { color: colors.muted }]}>
-                      Worthly is identifying your item and estimating its value.
-                    </Text>
-                  </View>
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      styles.demoBeamTrack,
+                      {
+                        transform: [
+                          {
+                            translateY: demoScanProgress.interpolate({
+                              inputRange: [0, 1],
+                              outputRange: [-84, 84],
+                            }),
+                          },
+                        ],
+                      },
+                    ]}
+                  >
+                    <View style={styles.demoBeam} />
+                  </Animated.View>
                 </View>
-              ) : null}
-
+                <Animated.View
+                  style={[
+                    styles.demoIdentify,
+                    {
+                      opacity: demoScanProgress.interpolate({
+                        inputRange: [0, 0.45, 0.75, 1],
+                        outputRange: [0.8, 0.9, 1, 1],
+                      }),
+                    },
+                  ]}
+                >
+                  <View style={styles.liveDot} />
+                  <Text style={styles.demoIdentifyText}>VINTAGE CAMERA</Text>
+                </Animated.View>
+                <Animated.View
+                  style={[
+                    styles.demoValueCard,
+                    {
+                      transform: [
+                        {
+                          translateY: demoScanProgress.interpolate({
+                            inputRange: [0, 0.7, 1],
+                            outputRange: [4, -2, 0],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
+                >
+                  <View style={styles.demoPriceRow}>
+                    <Text style={styles.demoPriceLabel}>BRAND NEW</Text>
+                    <Text style={styles.demoPrice}>$249</Text>
+                  </View>
+                  <View style={styles.demoPriceDivider} />
+                  <View style={styles.demoPriceRow}>
+                    <Text style={styles.demoPriceLabel}>USED</Text>
+                    <Text style={styles.demoPrice}>$160–$190</Text>
+                  </View>
+                </Animated.View>
+              </View>
+              <View style={styles.categoryRow}>
+                {['Electronics', 'Sneakers', 'Watches', 'Collectibles'].map((category, index) => (
+                  <Animated.View
+                    key={category}
+                    style={[
+                      styles.categoryPill,
+                      index === 0 && styles.categoryPillActive,
+                      {
+                        transform: [
+                          {
+                            translateY: welcomeMotion.interpolate({
+                              inputRange: [0, 1],
+                              outputRange: [index % 2 === 0 ? 2 : -2, index % 2 === 0 ? -2 : 2],
+                            }),
+                          },
+                        ],
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.categoryText, index === 0 && styles.categoryTextActive]}>{category}</Text>
+                  </Animated.View>
+                ))}
+              </View>
               {errorMessage ? (
                 <View style={[styles.messageCard, { backgroundColor: colors.dangerSoft }]}>
                   <Text style={[styles.messageText, { color: colors.danger }]}>{errorMessage}</Text>
                 </View>
               ) : null}
-
-              <View style={styles.historySection}>
-                <View style={styles.historyHeader}>
-                  <Text style={[styles.sectionTitle, { color: colors.text }]}>Recent Scans</Text>
-                  {history.length > 0 ? (
-                    <Text style={[styles.historyCount, { color: colors.muted }]}>
-                      {isPro ? `${history.length} saved` : `${visibleHistory.length} shown`}
-                    </Text>
-                  ) : null}
-                </View>
-                {historyMessage ? (
-                  <Text style={[styles.historyMessage, { color: colors.danger }]}>{historyMessage}</Text>
-                ) : null}
-                {!isPro && history.length > FREE_HISTORY_LIMIT ? (
-                  <View style={[styles.historyUpgrade, { backgroundColor: colors.accentSoft }]}>
-                    <Text style={[styles.bodyText, { color: colors.text }]}>
-                      Showing the latest {FREE_HISTORY_LIMIT} scans. Worthly Pro unlocks your full valuation history.
-                    </Text>
-                    <Pressable accessibilityRole="button" onPress={() => setPaywallVisible(true)}>
-                      <Text style={[styles.upgradeButtonText, { color: colors.accent }]}>Unlock full history</Text>
-                    </Pressable>
+              <View style={styles.actionDock}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={isAnalyzing || !storageReady || (!isPro && Boolean(usageMessage))}
+                  onPress={() => void chooseImage('camera')}
+                  style={({ pressed }) => [
+                    styles.shutterButton,
+                    (isAnalyzing || !storageReady || (!isPro && Boolean(usageMessage))) && styles.disabled,
+                    pressed && styles.shutterPressed,
+                  ]}
+                >
+                  <View style={styles.shutterInner}>
+                    <Text style={styles.shutterIcon}>⌾</Text>
                   </View>
-                ) : null}
-                {visibleHistory.length > 0 ? (
-                  <View style={styles.historyList}>
-                    {visibleHistory.map((scan) => (
-                      <Pressable
-                        accessibilityRole="button"
-                        key={scan.id}
-                        onPress={() => viewPastScan(scan)}
-                        style={[styles.historyItem, { backgroundColor: colors.surface, borderColor: colors.border }]}
-                      >
-                        {scan.imageBase64 ? (
-                          <Image
-                            accessibilityLabel={`Photo of ${scan.itemName}`}
-                            source={{ uri: imageDataUri(scan) ?? undefined }}
-                            style={styles.historyImage}
-                          />
-                        ) : (
-                          <View style={[styles.historyImagePlaceholder, { backgroundColor: colors.accentSoft }]}>
-                            <Text style={[styles.historyImagePlaceholderText, { color: colors.accent }]}>W</Text>
-                          </View>
-                        )}
-                        <View style={styles.historyItemCopy}>
-                          <Text numberOfLines={1} style={[styles.historyItemName, { color: colors.text }]}>
-                            {scan.itemName}
-                          </Text>
-                          <Text style={[styles.historyItemMeta, { color: colors.muted }]}>
-                            {scan.condition} · {new Date(scan.scannedAt).toLocaleDateString()}
-                          </Text>
-                        </View>
-                        <Text style={[styles.historyPrice, { color: colors.text }]}>
-                          {displayPrice(scan.minPrice, scan.currency)}
-                        </Text>
-                        <Text style={[styles.historyArrow, { color: colors.muted }]}>›</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                ) : (
-                  <View style={[styles.emptyHistory, { borderColor: colors.border }]}>
-                    <View style={[styles.emptyIcon, { backgroundColor: colors.accentSoft }]}>
-                      <Text style={[styles.emptyIconText, { color: colors.accent }]}>✦</Text>
-                    </View>
-                    <View>
-                      <Text style={[styles.emptyTitle, { color: colors.text }]}>Your scans live here</Text>
-                      <Text style={[styles.bodyText, { color: colors.muted }]}>
-                        Estimates you create will be saved on this device.
-                      </Text>
-                    </View>
-                  </View>
-                )}
-                {isPro && history.length > visibleHistory.length ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => setVisibleHistoryCount((count) => count + HISTORY_PAGE_SIZE)}
-                    style={[styles.loadOlderButton, { borderColor: colors.border }]}
-                  >
-                    <Text style={[styles.settingsActionText, { color: colors.accent }]}>Load older scans</Text>
-                  </Pressable>
-                ) : null}
+                </Pressable>
+                <Text style={styles.shutterLabel}>TAP TO SCAN</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={isAnalyzing || !storageReady || (!isPro && Boolean(usageMessage))}
+                  onPress={() => void chooseImage('library')}
+                  style={({ pressed }) => [styles.uploadPill, pressed && styles.uploadPressed]}
+                >
+                  <Text style={styles.uploadIcon}>↑</Text>
+                  <Text style={styles.uploadText}>Upload a photo</Text>
+                </Pressable>
               </View>
               <Text style={[styles.footerNote, { color: colors.muted }]}>
-                Your photos and scan history stay on this device.
+                Photos and scan history stay on this device.
               </Text>
             </View>
           )}
@@ -1049,6 +1410,19 @@ export default function App() {
                 <Text style={[styles.settingsChevron, { color: colors.muted }]}>›</Text>
               </Pressable>
 
+              <Text style={[styles.settingsLabel, { color: colors.text }]}>Your Worthly experience</Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setSettingsVisible(false);
+                  setWelcomeVisible(true);
+                }}
+                style={[styles.settingsAction, { borderColor: colors.border }]}
+              >
+                <Text style={[styles.settingsActionText, { color: colors.text }]}>Replay Intro</Text>
+                <Text style={[styles.settingsChevron, { color: colors.muted }]}>↻</Text>
+              </Pressable>
+
               <Text style={[styles.settingsLabel, { color: colors.text }]}>Subscription</Text>
               <Pressable
                 accessibilityRole="button"
@@ -1083,27 +1457,12 @@ export default function App() {
                 <Text style={[styles.settingsChevron, { color: colors.muted }]}>↗</Text>
               </Pressable>
 
-              {__DEV__ ? (
-                <View style={[styles.testModeRow, { borderColor: colors.border }]}>
-                  <View style={styles.testModeCopy}>
-                    <Text style={[styles.settingsActionText, { color: colors.text }]}>
-                      Developer / Test Mode: Simulate Pro Unlock
-                    </Text>
-                    <Text style={[styles.bodyText, { color: colors.muted }]}>
-                      Local testing only. This switch is hidden in production builds.
-                    </Text>
-                  </View>
-                  <Switch
-                    accessibilityLabel="Developer / Test Mode: Simulate Pro Unlock"
-                    onValueChange={(enabled) => void setDeveloperPro(enabled)}
-                    trackColor={{ false: colors.border, true: colors.accent }}
-                    value={simulatedPro}
-                  />
-                </View>
-              ) : null}
-
               <Text style={[styles.settingsLabel, { color: colors.text }]}>AI valuation disclaimer</Text>
               <Text style={[styles.bodyText, { color: colors.muted }]}>{AI_VALUATION_DISCLAIMER}</Text>
+              <Text style={[styles.settingsLabel, { color: colors.text }]}>Free plan</Text>
+              <Text style={[styles.bodyText, { color: colors.muted }]}>
+                The free plan includes 3 scans per day. Worthly Pro offers unlimited daily scans.
+              </Text>
 
               <Text style={[styles.settingsLabel, { color: colors.text }]}>Legal &amp; support</Text>
               <Pressable
@@ -1149,6 +1508,136 @@ export default function App() {
                 </Text>
               </Pressable>
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        animationType="fade"
+        onRequestClose={() => void dismissWelcome()}
+        transparent
+        visible={welcomeVisible}
+      >
+        <View style={styles.welcomeBackdrop}>
+          <View style={styles.welcomeOrbLarge} />
+          <View style={styles.welcomeCard}>
+            <Animated.View
+              style={[
+                styles.welcomeProductCard,
+                {
+                  transform: [
+                    {
+                      translateY: welcomeMotion.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [5, -9],
+                      }),
+                    },
+                    {
+                      rotate: welcomeMotion.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: ['-4deg', '3deg'],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <View style={styles.welcomeProductIcon}><Text style={styles.welcomeProductGlyph}>⌚</Text></View>
+              <View style={styles.welcomeCardLines}>
+                <View style={styles.welcomeCardLineWide} />
+                <View style={styles.welcomeCardLineShort} />
+              </View>
+              <View style={styles.welcomePriceTag}><Text style={styles.welcomePriceText}>$249</Text></View>
+            </Animated.View>
+            <Animated.View
+              style={[
+                styles.welcomeFloatingBadge,
+                {
+                  transform: [
+                    {
+                      translateY: welcomeMotion.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0, 10],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <Text style={styles.welcomeBadgeSpark}>✦</Text>
+              <Text style={styles.welcomeBadgeText}>RETAIL + RESALE</Text>
+            </Animated.View>
+            <Animated.Text
+              style={[
+                styles.welcomeEyebrow,
+                {
+                  opacity: welcomeMotion.interpolate({
+                    inputRange: [0, 0.35, 1],
+                    outputRange: [0.72, 1, 1],
+                  }),
+                },
+              ]}
+            >
+              MEET YOUR PERSONAL VALUE SCANNER
+            </Animated.Text>
+            <Animated.Text
+              style={[
+                styles.welcomeTitle,
+                {
+                  opacity: welcomeMotion.interpolate({
+                    inputRange: [0, 0.35, 1],
+                    outputRange: [0.8, 1, 1],
+                  }),
+                  transform: [
+                    {
+                      translateY: welcomeMotion.interpolate({
+                        inputRange: [0, 0.35, 1],
+                        outputRange: [8, 0, 0],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              Snap a picture.{'\n'}See what it’s worth.
+            </Animated.Text>
+            <Text style={styles.welcomeDescription}>
+              Snap a picture of any product — AI reveals what it’s worth, brand new and used.
+            </Text>
+            <Animated.View
+              style={[
+                styles.welcomeButtonSpring,
+                {
+                  transform: [{ scale: welcomeCtaScale }],
+                },
+              ]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void dismissWelcome()}
+                onPressIn={() =>
+                  Animated.spring(welcomeCtaScale, {
+                    toValue: 0.97,
+                    speed: 28,
+                    bounciness: 7,
+                    useNativeDriver: true,
+                  }).start()
+                }
+                onPressOut={() =>
+                  Animated.spring(welcomeCtaScale, {
+                    toValue: 1,
+                    speed: 22,
+                    bounciness: 8,
+                    useNativeDriver: true,
+                  }).start()
+                }
+                style={styles.welcomeButton}
+              >
+                <Text style={styles.welcomeButtonText}>Start Scanning</Text>
+                <Text style={styles.welcomeButtonArrow}>→</Text>
+              </Pressable>
+            </Animated.View>
+            <Text style={styles.welcomeFootnote}>YOUR SCANS. YOUR DEVICE. YOUR NEXT SMART MOVE.</Text>
           </View>
         </View>
       </Modal>
@@ -1244,153 +1733,48 @@ export default function App() {
         </View>
       </Modal>
 
-      <Modal
-        animationType="slide"
-        onRequestClose={() => setPaywallVisible(false)}
-        transparent
-        visible={paywallVisible}
-      >
-        <View style={styles.modalBackdrop}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close upgrade dialog"
-            onPress={() => setPaywallVisible(false)}
-            style={StyleSheet.absoluteFill}
-          />
-          <View style={[styles.modalCard, styles.paywallCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-            <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, { color: colors.text }]}>Upgrade to Worthly Pro</Text>
-              <Pressable accessibilityRole="button" onPress={() => setPaywallVisible(false)} hitSlop={12}>
-                <Text style={[styles.modalClose, { color: colors.muted }]}>×</Text>
-              </Pressable>
-            </View>
-            <View style={styles.paywallBenefits}>
-              {['Unlimited Daily Scans', 'Full Valuation History', 'Ad-Free Experience'].map((benefit) => (
-                <View key={benefit} style={styles.benefitRow}>
-                  <Text style={[styles.benefitCheck, { color: colors.accent }]}>✓</Text>
-                  <Text style={[styles.bodyText, { color: colors.text }]}>{benefit}</Text>
-                </View>
-              ))}
-            </View>
-            {revenueCatError ? (
-              <Text style={[styles.inlineNote, { color: colors.danger }]}>{revenueCatError}</Text>
-            ) : null}
-            {purchasePlans.length > 0 ? (
-              <View style={styles.paywallPlans}>
-                {purchasePlans.map((plan) => (
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={purchasingPackageId !== null}
-                    key={plan.productId}
-                    onPress={() =>
-                      void purchaseSelectedPackage(plan.packageToPurchase, plan.label)
-                    }
-                    style={[
-                      styles.planButton,
-                      { backgroundColor: colors.accent, opacity: purchasingPackageId ? 0.6 : 1 },
-                    ]}
-                  >
-                    <View style={styles.planButtonCopy}>
-                      <Text style={styles.primaryButtonText}>{plan.label}</Text>
-                      <Text style={styles.planBillingText}>{plan.billing}</Text>
-                    </View>
-                    <Text style={styles.planPriceText}>
-                      {purchasingPackageId === plan.packageToPurchase.identifier
-                        ? 'Processing…'
-                        : plan.packageToPurchase.product.priceString}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : (
-              <View style={[styles.messageCard, { backgroundColor: colors.accentSoft }]}>
-                <Text style={[styles.messageText, { color: colors.text }]}>
-                  {revenueCatLoading
-                    ? 'Loading plans…'
-                    : 'No purchase plans are available. Configure the lifetime, yearly, and monthly products in your RevenueCat Offering.'}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={!revenueCatConfigured}
-                  onPress={() => void refreshOfferings().catch((error: unknown) =>
-                    Alert.alert(
-                      'Could not load plans',
-                      error instanceof Error ? error.message : 'Please try again later.',
-                    ),
-                  )}
-                  style={[styles.secondaryButton, { borderColor: colors.border }]}
-                >
-                  <Text style={[styles.settingsActionText, { color: colors.accent }]}>Refresh plans</Text>
-                </Pressable>
-              </View>
-            )}
-            <Text style={[styles.bodyText, { color: colors.muted }]}>
-              Prices are shown by Google Play for your region. Monthly and yearly subscriptions renew automatically unless canceled at least 24 hours before renewal in Google Play. Lifetime access is a one-time purchase.
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              disabled={!revenueCatConfigured}
-              onPress={() => void presentRevenueCatPaywall()}
-              style={[styles.primaryButton, { backgroundColor: colors.accent, opacity: revenueCatConfigured ? 1 : 0.6 }]}
-            >
-              <Text style={styles.primaryButtonText}>Open RevenueCat Paywall</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={!revenueCatConfigured}
-              onPress={() => void restorePurchases()}
-              style={[
-                styles.secondaryButton,
-                { borderColor: colors.border, opacity: revenueCatConfigured ? 1 : 0.6 },
-              ]}
-            >
-              <Text style={[styles.settingsActionText, { color: colors.text }]}>Restore Purchases</Text>
-            </Pressable>
-            <Text style={[styles.inlineNote, { color: colors.muted }]}>
-              Development builds use RevenueCat Test Store. Live Google Play purchases require configured Play products and a production SDK key.
-            </Text>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  scrollContent: { flexGrow: 1, paddingBottom: 48 },
-  page: { width: '100%', maxWidth: 1000, alignSelf: 'center', paddingHorizontal: 24 },
+  scrollContent: { flexGrow: 1, paddingBottom: 32 },
+  page: { width: '100%', maxWidth: 760, alignSelf: 'center', paddingHorizontal: 20 },
+  glassBar: { backgroundColor: 'rgba(18,38,29,0.92)', borderRadius: 22, paddingHorizontal: 14, marginTop: 10 },
   topBar: {
-    minHeight: 92,
+    minHeight: 78,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#B8C6BA',
+    borderWidth: 1,
   },
-  brand: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  brandMark: { width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  brandMark: { width: 40, height: 40, borderRadius: 14, alignItems: 'center', justifyContent: 'center', shadowColor: '#10B981', shadowOpacity: 0.45, shadowRadius: 12 },
   brandMarkText: { color: '#FFFFFF', fontSize: 21, fontWeight: '800' },
   brandName: { fontSize: 18, fontWeight: '800', letterSpacing: -0.5 },
-  brandSubtitle: { fontSize: 12, marginTop: 1 },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  brandSubtitle: { fontSize: 9, marginTop: 2, letterSpacing: 1.4, fontWeight: '800' },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   headerButton: {
     minHeight: 40,
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 20,
     paddingHorizontal: 11,
     justifyContent: 'center',
   },
+  headerPill: { minHeight: 38 },
   headerButtonText: { fontSize: 12, fontWeight: '700' },
   settingsButton: {
-    width: 40,
-    height: 40,
+    width: 38,
+    height: 38,
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
   },
   settingsButtonText: { fontSize: 19, fontWeight: '700' },
+  historyBadge: { position: 'absolute', top: -5, right: -5, minWidth: 17, height: 17, borderRadius: 9, paddingHorizontal: 3, backgroundColor: '#10B981', alignItems: 'center', justifyContent: 'center' },
+  historyBadgeText: { color: '#062015', fontSize: 9, fontWeight: '900' },
   scanQuotaCard: {
     minHeight: 72,
     borderWidth: 1,
@@ -1498,6 +1882,105 @@ const styles = StyleSheet.create({
   emptyIconText: { fontSize: 19, fontWeight: '700' },
   emptyTitle: { fontSize: 14, fontWeight: '700', marginBottom: 3 },
   footerNote: { fontSize: 11, textAlign: 'center', marginTop: 28 },
+  scannerHome: { paddingTop: 18, paddingBottom: 22 },
+  scanProgressTrack: { height: 4, marginTop: 10, borderRadius: 4, backgroundColor: '#244234', overflow: 'hidden' },
+  scanProgressFill: { height: '100%', minWidth: 6, borderRadius: 4, backgroundColor: '#10B981' },
+  upgradePill: { backgroundColor: '#0F3928', paddingVertical: 10, paddingHorizontal: 13, borderRadius: 20, borderWidth: 1, borderColor: '#176844' },
+  demoEyebrow: { color: '#73B392', fontSize: 9, fontWeight: '900', letterSpacing: 1.8, textAlign: 'center', marginTop: 18 },
+  demoStage: { height: 270, marginTop: 1, marginBottom: 4, alignItems: 'center', justifyContent: 'center', overflow: 'visible' },
+  demoGlow: { position: 'absolute', width: 218, height: 218, borderRadius: 109, backgroundColor: 'rgba(16,185,129,0.06)' },
+  demoFrame: { width: 214, height: 202, borderRadius: 30, backgroundColor: '#0B1A13', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#1C4E37', overflow: 'hidden' },
+  viewfinderCorner: { position: 'absolute', width: 28, height: 28, borderColor: '#34D399' },
+  cornerTopLeft: { top: -1, left: -1, borderTopWidth: 3, borderLeftWidth: 3, borderTopLeftRadius: 13 },
+  cornerTopRight: { top: -1, right: -1, borderTopWidth: 3, borderRightWidth: 3, borderTopRightRadius: 13 },
+  cornerBottomLeft: { bottom: -1, left: -1, borderBottomWidth: 3, borderLeftWidth: 3, borderBottomLeftRadius: 13 },
+  cornerBottomRight: { bottom: -1, right: -1, borderBottomWidth: 3, borderRightWidth: 3, borderBottomRightRadius: 13 },
+  demoCamera: { width: 112, height: 75, alignItems: 'center', justifyContent: 'center', zIndex: 1 },
+  demoCameraTop: { position: 'absolute', width: 40, height: 13, top: -5, left: 18, borderTopLeftRadius: 7, borderTopRightRadius: 7, backgroundColor: '#244C36', borderWidth: 1, borderColor: '#37674C' },
+  demoCameraBody: { width: 112, height: 68, borderRadius: 16, backgroundColor: '#193326', borderWidth: 1, borderColor: '#37674C', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-evenly' },
+  demoFlash: { width: 9, height: 9, borderRadius: 3, backgroundColor: '#B1F7D0', borderWidth: 2, borderColor: '#74C99A' },
+  demoLensOuter: { width: 45, height: 45, borderRadius: 23, alignItems: 'center', justifyContent: 'center', backgroundColor: '#10251B', borderWidth: 5, borderColor: '#2A7250' },
+  demoLensInner: { width: 24, height: 24, borderRadius: 12, backgroundColor: '#164632', borderWidth: 2, borderColor: '#53D998' },
+  demoShutter: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#81D8A8' },
+  demoBeamTrack: { position: 'absolute', left: 10, right: 10, top: 100, height: 1, zIndex: 2 },
+  demoBeam: { height: 2, backgroundColor: '#63FFC1', shadowColor: '#10B981', shadowOpacity: 0.95, shadowRadius: 12, elevation: 5 },
+  demoIdentify: { position: 'absolute', zIndex: 3, top: 17, left: 0, flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#254A38' },
+  demoIdentifyText: { color: '#D5F6E4', fontSize: 8, fontWeight: '900', letterSpacing: 0.7 },
+  demoValueCard: { position: 'absolute', zIndex: 3, right: 0, bottom: 5, width: 178, paddingHorizontal: 13, paddingVertical: 10, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#286546', shadowColor: '#10B981', shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
+  demoPriceRow: { minHeight: 26, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  demoPriceDivider: { height: StyleSheet.hairlineWidth, backgroundColor: '#315641' },
+  demoPriceLabel: { color: '#87B59A', fontSize: 8, fontWeight: '900', letterSpacing: 0.8 },
+  demoPrice: { color: '#E8FFF1', fontSize: 12, fontWeight: '900' },
+  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#10B981' },
+  categoryRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 8, marginBottom: 22 },
+  categoryPill: { borderWidth: 1, borderColor: '#244234', backgroundColor: '#0B1A13', borderRadius: 18, paddingHorizontal: 11, paddingVertical: 8 },
+  categoryPillActive: { backgroundColor: '#103A29', borderColor: '#176844' },
+  categoryText: { color: '#8EAA9A', fontSize: 10, fontWeight: '700' },
+  categoryTextActive: { color: '#8FF0C1' },
+  actionDock: { alignItems: 'center', paddingTop: 4 },
+  shutterButton: { width: 104, height: 104, borderRadius: 52, borderWidth: 2, borderColor: '#34D399', alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(16,185,129,0.14)', shadowColor: '#10B981', shadowOpacity: 0.5, shadowRadius: 24, elevation: 8 },
+  shutterInner: { width: 78, height: 78, borderRadius: 39, backgroundColor: '#10B981', alignItems: 'center', justifyContent: 'center' },
+  shutterIcon: { color: '#042014', fontSize: 42, fontWeight: '500', lineHeight: 50 },
+  shutterPressed: { transform: [{ scale: 0.94 }], opacity: 0.88 },
+  shutterLabel: { color: '#73B392', fontSize: 9, fontWeight: '900', letterSpacing: 2, marginTop: 13 },
+  uploadPill: { minHeight: 46, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 18, borderRadius: 24, marginTop: 17, borderWidth: 1, borderColor: '#2A4C3A', backgroundColor: '#12261D' },
+  uploadPressed: { backgroundColor: '#193629' },
+  uploadIcon: { color: '#34D399', fontSize: 20, fontWeight: '800' },
+  uploadText: { color: '#D7F3E4', fontSize: 12, fontWeight: '700' },
+  scanningScreen: { flex: 1, alignItems: 'center', paddingTop: 35, paddingBottom: 32 },
+  scanningHeading: { width: '100%', marginBottom: 24 },
+  scanTitle: { fontSize: 32, lineHeight: 38 },
+  scanImageFrame: { width: '100%', maxWidth: 370, height: 350, borderRadius: 28, overflow: 'hidden', backgroundColor: '#0B1A13', borderWidth: 1, borderColor: '#1C4E37', alignItems: 'center', justifyContent: 'center' },
+  scanPreview: { width: '100%', height: '100%', position: 'absolute' },
+  scanRingOuter: { position: 'absolute', width: 280, height: 280, borderRadius: 140, borderWidth: 1, borderColor: 'rgba(52,211,153,0.42)' },
+  scanRingInner: { position: 'absolute', width: 210, height: 210, borderRadius: 105, borderWidth: 1, borderColor: 'rgba(52,211,153,0.24)' },
+  scanLaser: { position: 'absolute', left: 18, right: 18, height: 2, backgroundColor: '#34D399', shadowColor: '#34D399', shadowOpacity: 0.9, shadowRadius: 12, elevation: 5 },
+  scanCorner: { position: 'absolute', width: 31, height: 31, borderColor: '#34D399', zIndex: 2 },
+  scanCornerTopLeft: { top: 14, left: 14, borderTopWidth: 3, borderLeftWidth: 3, borderTopLeftRadius: 14 },
+  scanCornerTopRight: { top: 14, right: 14, borderTopWidth: 3, borderRightWidth: 3, borderTopRightRadius: 14 },
+  scanCornerBottomLeft: { bottom: 14, left: 14, borderBottomWidth: 3, borderLeftWidth: 3, borderBottomLeftRadius: 14 },
+  scanCornerBottomRight: { bottom: 14, right: 14, borderBottomWidth: 3, borderRightWidth: 3, borderBottomRightRadius: 14 },
+  scanStatusList: { width: '100%', maxWidth: 370, gap: 16, marginTop: 26 },
+  scanStatusRow: { flexDirection: 'row', alignItems: 'center', gap: 11 },
+  scanStatusDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#345343' },
+  scanStatusDotActive: { backgroundColor: '#34D399', shadowColor: '#10B981', shadowOpacity: 0.8, shadowRadius: 6 },
+  scanStatusText: { flex: 1, fontSize: 13, fontWeight: '600' },
+  scanStatusCheck: { color: '#34D399', fontSize: 13, fontWeight: '900' },
+  resultPhoto: { width: '100%', height: 260, borderRadius: 22, backgroundColor: '#0B1A13' },
+  newRetailCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: 14, borderRadius: 16, borderWidth: 1, borderColor: '#24513A', backgroundColor: '#0B1A13', marginTop: 4 },
+  newRetailPrice: { fontSize: 22, fontWeight: '900', marginTop: 5 },
+  valueScore: { width: 63, height: 63, borderRadius: 32, borderWidth: 3, borderColor: '#10B981', alignItems: 'center', justifyContent: 'center', backgroundColor: '#103A29' },
+  valueScoreNumber: { color: '#D9FFEA', fontSize: 18, lineHeight: 20, fontWeight: '900' },
+  valueScoreLabel: { color: '#86CFA8', fontSize: 6, letterSpacing: 1, fontWeight: '900', marginTop: 2 },
+  historyScreen: { paddingTop: 34, paddingBottom: 24 },
+  historyScreenHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 23 },
+  historyScreenCount: { fontSize: 38, fontWeight: '900' },
+  historyGlassCard: { minHeight: 86, borderRadius: 19, padding: 12 },
+  welcomeBackdrop: { flex: 1, backgroundColor: '#060D0A', alignItems: 'center', justifyContent: 'center', padding: 22, overflow: 'hidden' },
+  welcomeOrbLarge: { position: 'absolute', width: 340, height: 340, borderRadius: 170, top: '9%', right: -140, backgroundColor: 'rgba(16,185,129,0.08)' },
+  welcomeCard: { width: '100%', maxWidth: 460, alignItems: 'center', paddingVertical: 18 },
+  welcomeProductCard: { width: 238, height: 155, borderRadius: 24, borderWidth: 1, borderColor: '#286044', backgroundColor: '#12261D', padding: 18, flexDirection: 'row', alignItems: 'center', gap: 12, shadowColor: '#10B981', shadowOpacity: 0.23, shadowRadius: 24, elevation: 7 },
+  welcomeProductIcon: { width: 55, height: 65, borderRadius: 16, backgroundColor: '#0B3928', alignItems: 'center', justifyContent: 'center' },
+  welcomeProductGlyph: { color: '#77EAB3', fontSize: 30 },
+  welcomeCardLines: { flex: 1, gap: 9 },
+  welcomeCardLineWide: { width: '88%', height: 8, borderRadius: 5, backgroundColor: '#386049' },
+  welcomeCardLineShort: { width: '56%', height: 6, borderRadius: 5, backgroundColor: '#264A37' },
+  welcomePriceTag: { position: 'absolute', right: 14, bottom: 12, backgroundColor: '#10B981', borderRadius: 9, paddingHorizontal: 10, paddingVertical: 6 },
+  welcomePriceText: { color: '#042014', fontSize: 12, fontWeight: '900' },
+  welcomeFloatingBadge: { flexDirection: 'row', gap: 8, alignItems: 'center', borderWidth: 1, borderColor: '#24513A', backgroundColor: '#0F281C', paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, marginTop: -6, marginBottom: 40 },
+  welcomeBadgeSpark: { color: '#34D399', fontSize: 14 },
+  welcomeBadgeText: { color: '#B9EBD0', fontSize: 9, fontWeight: '800', letterSpacing: 1 },
+  welcomeEyebrow: { color: '#59C995', fontSize: 9, fontWeight: '900', letterSpacing: 2, textAlign: 'center', marginBottom: 13 },
+  welcomeTitle: { color: '#F2FFF8', fontSize: 34, lineHeight: 40, letterSpacing: -1.3, fontWeight: '900', textAlign: 'center' },
+  welcomeDescription: { color: '#A5C4B2', fontSize: 14, lineHeight: 22, textAlign: 'center', marginTop: 13, maxWidth: 320 },
+  welcomeButton: { width: '100%', maxWidth: 310, minHeight: 56, borderRadius: 18, backgroundColor: '#10B981', marginTop: 29, paddingHorizontal: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', shadowColor: '#10B981', shadowOpacity: 0.38, shadowRadius: 18, elevation: 6 },
+  welcomeButtonSpring: { width: '100%', maxWidth: 310 },
+  welcomeButtonText: { color: '#042014', fontSize: 15, fontWeight: '900' },
+  welcomeButtonArrow: { position: 'absolute', right: 20, color: '#042014', fontSize: 22, fontWeight: '800' },
+  welcomeFootnote: { color: '#60816E', fontSize: 8, letterSpacing: 1.2, fontWeight: '800', marginTop: 20, textAlign: 'center' },
+  adPlaceholder: { minHeight: 46, marginTop: 10, borderWidth: 1, borderRadius: 13, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, opacity: 0.7 },
+  adPlaceholderIcon: { color: '#69A987', fontSize: 12 },
+  adPlaceholderText: { fontSize: 11, fontWeight: '700', textAlign: 'center' },
   resultPage: { paddingTop: 28 },
   backLink: { alignSelf: 'flex-start', marginBottom: 22 },
   backLinkText: { fontSize: 14, fontWeight: '700' },
@@ -1534,7 +2017,6 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     padding: 20,
   },
-  paywallCard: { maxWidth: 480 },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1558,16 +2040,6 @@ const styles = StyleSheet.create({
   },
   settingsActionText: { fontSize: 13, fontWeight: '700', flexShrink: 1 },
   settingsChevron: { fontSize: 20 },
-  testModeRow: {
-    minHeight: 70,
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  testModeCopy: { flex: 1, gap: 5 },
   deleteButton: {
     minHeight: 48,
     borderWidth: 1,
@@ -1598,23 +2070,6 @@ const styles = StyleSheet.create({
   currencyCode: { fontSize: 13, fontWeight: '700' },
   currencyName: { fontSize: 11 },
   selectedCurrency: { fontSize: 11, fontWeight: '700' },
-  paywallBenefits: { gap: 12, marginBottom: 18 },
-  benefitRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  benefitCheck: { fontSize: 17, fontWeight: '800' },
-  paywallPlans: { gap: 10, marginBottom: 16 },
-  planButton: {
-    minHeight: 62,
-    borderRadius: 14,
-    paddingHorizontal: 15,
-    paddingVertical: 11,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  planButtonCopy: { flex: 1, gap: 4 },
-  planBillingText: { color: 'rgba(255,255,255,0.82)', fontSize: 11 },
-  planPriceText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
   secondaryButton: {
     minHeight: 48,
     borderWidth: 1,

@@ -8,7 +8,7 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/heif',
 ]);
 const PROMPT =
-  'You are a practical secondhand-market pricing assistant. Identify the main item in the image and estimate a realistic current resale price range in USD for an ordinary local marketplace. Consider visible condition, typical age, demand, and comparable secondhand goods; do not claim certainty or invent exact listings. Return strictly valid JSON only, with exactly these keys and types: "itemName" (string), "condition" (one of "New", "Like New", "Good", "Fair"), "minPrice" (number), "maxPrice" (number), "currency" (exactly "USD"), "valueFactors" (array of exactly 3 short bullet strings, without bullet characters), and "resellTips" (array of exactly 2 short tips). Prices must be non-negative numbers and maxPrice must be at least minPrice. Do not include markdown or any text outside the JSON.';
+  'You are a practical secondhand-market pricing assistant. Identify the main item in the image and estimate (1) a realistic current used resale price range in USD for an ordinary local marketplace and (2) a realistic brand-new retail price in USD for the same item. Consider visible condition, typical age, demand, and comparable goods; do not claim certainty or invent exact listings. If an exact model cannot be identified, estimate from the closest recognizable product category and clearly keep the value conservative. Return strictly valid JSON only, with exactly these keys and types: "itemName" (string), "condition" (one of "New", "Like New", "Good", "Fair"), "minPrice" (number), "maxPrice" (number), "newRetailPrice" (number), "currency" (exactly "USD"), "valueFactors" (array of exactly 3 short bullet strings, without bullet characters), and "resellTips" (array of exactly 2 short tips). Prices must be non-negative numbers and maxPrice must be at least minPrice. Do not include markdown or any text outside the JSON.';
 
 type Condition = 'New' | 'Like New' | 'Good' | 'Fair';
 
@@ -17,6 +17,7 @@ type Estimate = {
   condition: Condition;
   minPrice: number;
   maxPrice: number;
+  newRetailPrice: number;
   currency: 'USD';
   valueFactors: string[];
   resellTips: string[];
@@ -61,6 +62,9 @@ function parseEstimate(value: unknown): Estimate | null {
     typeof result.maxPrice !== 'number' ||
     !Number.isFinite(result.maxPrice) ||
     result.maxPrice < result.minPrice ||
+    typeof result.newRetailPrice !== 'number' ||
+    !Number.isFinite(result.newRetailPrice) ||
+    result.newRetailPrice < 0 ||
     result.currency !== 'USD' ||
     !isStringArray(result.valueFactors, 3) ||
     !isStringArray(result.resellTips, 2)
@@ -73,6 +77,7 @@ function parseEstimate(value: unknown): Estimate | null {
     condition: result.condition as Condition,
     minPrice: result.minPrice,
     maxPrice: result.maxPrice,
+    newRetailPrice: result.newRetailPrice,
     currency: 'USD',
     valueFactors: result.valueFactors.map((factor) => factor.trim()),
     resellTips: result.resellTips.map((tip) => tip.trim()),
