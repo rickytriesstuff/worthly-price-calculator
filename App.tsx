@@ -1,5 +1,4 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { GoogleGenerativeAI } from '@google/generative-ai';
 import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
 import * as ImagePicker from 'expo-image-picker';
@@ -19,6 +18,8 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import RevenueCatUI, { PAYWALL_RESULT } from 'react-native-purchases-ui';
+import type { PurchasesPackage } from 'react-native-purchases';
 import {
   CURRENCIES,
   convertPrice,
@@ -29,6 +30,8 @@ import {
   getCurrencySymbol,
   parseRateSnapshot,
 } from './currency';
+import { useRevenueCat, WORTHLY_PRO_ENTITLEMENT } from './useRevenueCat';
+import { requestItemValuation } from './valuationApi';
 
 type Condition = 'New' | 'Like New' | 'Good' | 'Fair';
 
@@ -60,6 +63,11 @@ const HISTORY_PAGE_SIZE = 10;
 const FREE_SCANS_PER_DAY = 5;
 const AI_VALUATION_DISCLAIMER =
   'Valuations are AI-generated estimates for informational purposes only and do not constitute formal appraisals.';
+const REVENUECAT_PLANS = [
+  { productId: 'monthly', label: 'Monthly', billing: 'Auto-renews monthly' },
+  { productId: 'yearly', label: 'Yearly', billing: 'Auto-renews yearly' },
+  { productId: 'lifetime', label: 'Lifetime', billing: 'One-time purchase' },
+] as const;
 
 type DailyScanUsage = {
   date: string;
@@ -130,6 +138,15 @@ function imageDataUri(scan: ScanRecord): string | null {
   return `data:${scan.imageMimeType};base64,${scan.imageBase64}`;
 }
 
+function isPurchaseCancelled(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'userCancelled' in error &&
+    error.userCancelled === true
+  );
+}
+
 export default function App() {
   const colorScheme = useColorScheme();
   const colors = palettes[colorScheme === 'dark' ? 'dark' : 'light'];
@@ -158,8 +175,27 @@ export default function App() {
   const [currencyPickerVisible, setCurrencyPickerVisible] = useState(false);
   const [paywallVisible, setPaywallVisible] = useState(false);
   const [currencySearch, setCurrencySearch] = useState('');
+  const [purchasingPackageId, setPurchasingPackageId] = useState<string | null>(null);
   const scanLock = useRef(false);
-  const isPro = __DEV__ && simulatedPro;
+  const {
+    customerInfo,
+    offering,
+    isConfigured: revenueCatConfigured,
+    isLoading: revenueCatLoading,
+    error: revenueCatError,
+    refreshCustomerInfo,
+    refreshOfferings,
+    purchasePackage: purchaseRevenueCatPackage,
+    restorePurchases: restoreRevenueCatPurchases,
+  } = useRevenueCat();
+  const hasPaidEntitlement = Boolean(customerInfo?.entitlements.active[WORTHLY_PRO_ENTITLEMENT]);
+  const isPro = hasPaidEntitlement || (__DEV__ && simulatedPro);
+  const purchasePlans = REVENUECAT_PLANS.flatMap((plan) => {
+    const packageToPurchase = offering?.availablePackages.find(
+      (candidate) => candidate.product.identifier === plan.productId,
+    );
+    return packageToPurchase ? [{ ...plan, packageToPurchase }] : [];
+  });
   const scansUsedToday = dailyUsage.date === today ? dailyUsage.count : 0;
   const scansRemaining = Math.max(0, FREE_SCANS_PER_DAY - scansUsedToday);
   const visibleHistory = isPro
@@ -329,34 +365,7 @@ export default function App() {
     base64: string,
     mimeType: string,
   ): Promise<Estimate> {
-    const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'your_api_key_here') {
-      throw new Error('Add your Gemini API key to the root .env file, then restart Expo.');
-    }
-
-    const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({
-      model: 'gemini-3.5-flash-lite',
-      generationConfig: { responseMimeType: 'application/json' },
-    });
-    const prompt = `You are a practical secondhand-market pricing assistant. Identify the main item in the image and estimate a realistic current resale price range in USD for an ordinary local marketplace. Consider visible condition, typical age, demand, and comparable secondhand goods; do not claim certainty or invent exact listings. Return strictly valid JSON only, with exactly these keys and types: "itemName" (string), "condition" (one of "New", "Like New", "Good", "Fair"), "minPrice" (number), "maxPrice" (number), "currency" (exactly "USD"), "valueFactors" (array of exactly 3 short bullet strings, without bullet characters), and "resellTips" (array of exactly 2 short tips). Prices must be non-negative numbers and maxPrice must be at least minPrice. Do not include markdown or any text outside the JSON.`;
-    const response = await model.generateContent({
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: prompt },
-            { inlineData: { mimeType, data: base64 } },
-          ],
-        },
-      ],
-    });
-    const responseText = response.response.text();
-    let result: unknown;
-    try {
-      result = JSON.parse(responseText);
-    } catch {
-      throw new Error('The AI returned an unreadable estimate. Please try another photo.');
-    }
+    const result = await requestItemValuation(base64, mimeType);
     if (!isEstimate(result, 'USD')) {
       throw new Error('The AI estimate did not match the required format. Please try again.');
     }
@@ -377,6 +386,9 @@ export default function App() {
       }
       const currentUsage = dailyUsage.date === getLocalDateKey() ? dailyUsage.count : 0;
       if (!isPro && currentUsage >= FREE_SCANS_PER_DAY) {
+        if (revenueCatLoading) {
+          throw new Error('Checking your Worthly Pro access. Please try again in a moment.');
+        }
         setPaywallVisible(true);
         return;
       }
@@ -414,6 +426,9 @@ export default function App() {
       const scanDate = getLocalDateKey();
       const currentCount = dailyUsage.date === scanDate ? dailyUsage.count : 0;
       if (!isPro && currentCount >= FREE_SCANS_PER_DAY) {
+        if (revenueCatLoading) {
+          throw new Error('Checking your Worthly Pro access. Please try again in a moment.');
+        }
         setCurrentScan(null);
         setSelectedImage(null);
         setPaywallVisible(true);
@@ -505,20 +520,118 @@ export default function App() {
     }
   }
 
-  function restorePurchases() {
-    Alert.alert(
-      'Restore purchases',
-      isPro
-        ? 'Developer test mode is simulating Worthly Pro. Real Google Play purchases cannot be restored until billing is connected.'
-        : 'No purchase provider is connected yet. Google Play purchase restoration will be available after billing is configured.',
-    );
+  async function restorePurchases() {
+    if (!revenueCatConfigured) {
+      Alert.alert('Restore purchases unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
+      return;
+    }
+    try {
+      const restoredInfo = await restoreRevenueCatPurchases();
+      const restoredPro = Boolean(restoredInfo.entitlements.active[WORTHLY_PRO_ENTITLEMENT]);
+      Alert.alert(
+        restoredPro ? 'Purchases restored' : 'No active purchase found',
+        restoredPro
+          ? 'Worthly Pro access has been restored.'
+          : 'No Worthly Pro purchase was found for this store account.',
+      );
+    } catch (error) {
+      Alert.alert(
+        'Could not restore purchases',
+        error instanceof Error ? error.message : 'Please try again later.',
+      );
+    }
   }
 
-  function startSubscription() {
-    Alert.alert(
-      'Subscriptions are not connected',
-      'Worthly Pro is offered at $4.99/month. Google Play Billing must be configured before a purchase can be completed.',
-    );
+  async function purchaseSelectedPackage(
+    packageToPurchase: PurchasesPackage,
+    planLabel: string,
+  ) {
+    if (!revenueCatConfigured) {
+      Alert.alert('Purchases unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
+      return;
+    }
+    setPurchasingPackageId(packageToPurchase.identifier);
+    try {
+      const updatedInfo = await purchaseRevenueCatPackage(packageToPurchase);
+      if (updatedInfo.entitlements.active[WORTHLY_PRO_ENTITLEMENT]) {
+        setPaywallVisible(false);
+        Alert.alert('Worthly Pro is active', `${planLabel} access has been activated.`);
+      } else {
+        Alert.alert(
+          'Purchase pending',
+          'The store has not activated Worthly Pro yet. Check your store account or try restoring purchases.',
+        );
+      }
+    } catch (error) {
+      if (!isPurchaseCancelled(error)) {
+        Alert.alert(
+          'Purchase failed',
+          error instanceof Error ? error.message : 'The purchase could not be completed.',
+        );
+      }
+    } finally {
+      setPurchasingPackageId(null);
+    }
+  }
+
+  async function presentRevenueCatPaywall() {
+    if (!revenueCatConfigured) {
+      Alert.alert('Paywall unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
+      return;
+    }
+    try {
+      const currentOffering = offering ?? (await refreshOfferings());
+      if (!currentOffering) {
+        Alert.alert(
+          'No paywall available',
+          'Create a current Offering and publish a RevenueCat Paywall in your RevenueCat dashboard.',
+        );
+        return;
+      }
+      const result = await RevenueCatUI.presentPaywall({
+        offering: currentOffering,
+        displayCloseButton: true,
+      });
+      if (result === PAYWALL_RESULT.PURCHASED || result === PAYWALL_RESULT.RESTORED) {
+        try {
+          const updatedInfo = await refreshCustomerInfo();
+          if (updatedInfo.entitlements.active[WORTHLY_PRO_ENTITLEMENT]) {
+            setPaywallVisible(false);
+          }
+        } catch (error) {
+          Alert.alert(
+            'Could not refresh subscription status',
+            error instanceof Error ? error.message : 'Reopen Worthly to refresh access.',
+          );
+        }
+      } else if (result === PAYWALL_RESULT.ERROR || result === PAYWALL_RESULT.NOT_PRESENTED) {
+        Alert.alert(
+          'Paywall could not be shown',
+          'Check that the RevenueCat Offering has a published Paywall and available products.',
+        );
+      }
+    } catch (error) {
+      Alert.alert(
+        'Paywall error',
+        error instanceof Error ? error.message : 'The RevenueCat Paywall could not be presented.',
+      );
+    }
+  }
+
+  async function presentCustomerCenter() {
+    if (!revenueCatConfigured) {
+      Alert.alert('Subscription management unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
+      return;
+    }
+    try {
+      await RevenueCatUI.presentCustomerCenter();
+      await refreshCustomerInfo();
+    } catch (error) {
+      Alert.alert(
+        'Could not open Customer Center',
+        error instanceof Error ? error.message : 'Please try again later.',
+      );
+    }
   }
 
   function confirmDeleteAllData() {
@@ -728,7 +841,11 @@ export default function App() {
                     {isPro ? 'Worthly Pro · Unlimited scans' : `${scansRemaining} of ${FREE_SCANS_PER_DAY} free scans left today`}
                   </Text>
                   <Text style={[styles.scanQuotaSubtitle, { color: colors.muted }]}>
-                    {isPro ? 'Your test-mode Pro access is active.' : 'Your free scans reset each day.'}
+                    {hasPaidEntitlement
+                      ? 'Your Worthly Pro entitlement is active.'
+                      : simulatedPro && __DEV__
+                        ? 'Developer test-mode Pro access is active.'
+                        : 'Your free scans reset each day.'}
                   </Text>
                 </View>
                 {!isPro ? (
@@ -935,15 +1052,25 @@ export default function App() {
               <Text style={[styles.settingsLabel, { color: colors.text }]}>Subscription</Text>
               <Pressable
                 accessibilityRole="button"
-                onPress={restorePurchases}
+                onPress={() => void restorePurchases()}
                 style={[styles.settingsAction, { borderColor: colors.border }]}
               >
                 <Text style={[styles.settingsActionText, { color: colors.text }]}>Restore Purchases</Text>
                 <Text style={[styles.settingsChevron, { color: colors.muted }]}>›</Text>
               </Pressable>
-              {ratesMessage ? (
-                <Text style={[styles.inlineNote, { color: colors.danger }]}>{ratesMessage}</Text>
+              {revenueCatError ? (
+                <Text style={[styles.inlineNote, { color: colors.danger }]}>{revenueCatError}</Text>
+              ) : revenueCatLoading ? (
+                <Text style={[styles.inlineNote, { color: colors.muted }]}>Checking subscription status…</Text>
               ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void presentCustomerCenter()}
+                style={[styles.settingsAction, { borderColor: colors.border }]}
+              >
+                <Text style={[styles.settingsActionText, { color: colors.text }]}>Open Customer Center</Text>
+                <Text style={[styles.settingsChevron, { color: colors.muted }]}>›</Text>
+              </Pressable>
               <Text style={[styles.bodyText, { color: colors.muted }]}>
                 You can cancel anytime in Google Play. Open subscriptions to review or cancel a plan.
               </Text>
@@ -1137,7 +1264,6 @@ export default function App() {
                 <Text style={[styles.modalClose, { color: colors.muted }]}>×</Text>
               </Pressable>
             </View>
-            <Text style={[styles.paywallPrice, { color: colors.text }]}>$4.99<Text style={styles.paywallPeriod}>/month</Text></Text>
             <View style={styles.paywallBenefits}>
               {['Unlimited Daily Scans', 'Full Valuation History', 'Ad-Free Experience'].map((benefit) => (
                 <View key={benefit} style={styles.benefitRow}>
@@ -1146,25 +1272,82 @@ export default function App() {
                 </View>
               ))}
             </View>
+            {revenueCatError ? (
+              <Text style={[styles.inlineNote, { color: colors.danger }]}>{revenueCatError}</Text>
+            ) : null}
+            {purchasePlans.length > 0 ? (
+              <View style={styles.paywallPlans}>
+                {purchasePlans.map((plan) => (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={purchasingPackageId !== null}
+                    key={plan.productId}
+                    onPress={() =>
+                      void purchaseSelectedPackage(plan.packageToPurchase, plan.label)
+                    }
+                    style={[
+                      styles.planButton,
+                      { backgroundColor: colors.accent, opacity: purchasingPackageId ? 0.6 : 1 },
+                    ]}
+                  >
+                    <View style={styles.planButtonCopy}>
+                      <Text style={styles.primaryButtonText}>{plan.label}</Text>
+                      <Text style={styles.planBillingText}>{plan.billing}</Text>
+                    </View>
+                    <Text style={styles.planPriceText}>
+                      {purchasingPackageId === plan.packageToPurchase.identifier
+                        ? 'Processing…'
+                        : plan.packageToPurchase.product.priceString}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : (
+              <View style={[styles.messageCard, { backgroundColor: colors.accentSoft }]}>
+                <Text style={[styles.messageText, { color: colors.text }]}>
+                  {revenueCatLoading
+                    ? 'Loading plans…'
+                    : 'No purchase plans are available. Configure the lifetime, yearly, and monthly products in your RevenueCat Offering.'}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={!revenueCatConfigured}
+                  onPress={() => void refreshOfferings().catch((error: unknown) =>
+                    Alert.alert(
+                      'Could not load plans',
+                      error instanceof Error ? error.message : 'Please try again later.',
+                    ),
+                  )}
+                  style={[styles.secondaryButton, { borderColor: colors.border }]}
+                >
+                  <Text style={[styles.settingsActionText, { color: colors.accent }]}>Refresh plans</Text>
+                </Pressable>
+              </View>
+            )}
             <Text style={[styles.bodyText, { color: colors.muted }]}>
-              $4.99/month. Auto-renews monthly unless canceled at least 24 hours before the end of the current period via Google Play.
+              Prices are shown by Google Play for your region. Monthly and yearly subscriptions renew automatically unless canceled at least 24 hours before renewal in Google Play. Lifetime access is a one-time purchase.
             </Text>
             <Pressable
               accessibilityRole="button"
-              onPress={startSubscription}
-              style={[styles.primaryButton, { backgroundColor: colors.accent }]}
+              disabled={!revenueCatConfigured}
+              onPress={() => void presentRevenueCatPaywall()}
+              style={[styles.primaryButton, { backgroundColor: colors.accent, opacity: revenueCatConfigured ? 1 : 0.6 }]}
             >
-              <Text style={styles.primaryButtonText}>Continue — $4.99/month</Text>
+              <Text style={styles.primaryButtonText}>Open RevenueCat Paywall</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              onPress={restorePurchases}
-              style={[styles.secondaryButton, { borderColor: colors.border }]}
+              disabled={!revenueCatConfigured}
+              onPress={() => void restorePurchases()}
+              style={[
+                styles.secondaryButton,
+                { borderColor: colors.border, opacity: revenueCatConfigured ? 1 : 0.6 },
+              ]}
             >
               <Text style={[styles.settingsActionText, { color: colors.text }]}>Restore Purchases</Text>
             </Pressable>
             <Text style={[styles.inlineNote, { color: colors.muted }]}>
-              Google Play Billing is not connected in this pre-launch build. No purchase will be made.
+              Development builds use RevenueCat Test Store. Live Google Play purchases require configured Play products and a production SDK key.
             </Text>
           </View>
         </View>
@@ -1415,11 +1598,23 @@ const styles = StyleSheet.create({
   currencyCode: { fontSize: 13, fontWeight: '700' },
   currencyName: { fontSize: 11 },
   selectedCurrency: { fontSize: 11, fontWeight: '700' },
-  paywallPrice: { fontSize: 34, fontWeight: '800', marginBottom: 16 },
-  paywallPeriod: { fontSize: 15, fontWeight: '500' },
   paywallBenefits: { gap: 12, marginBottom: 18 },
   benefitRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   benefitCheck: { fontSize: 17, fontWeight: '800' },
+  paywallPlans: { gap: 10, marginBottom: 16 },
+  planButton: {
+    minHeight: 62,
+    borderRadius: 14,
+    paddingHorizontal: 15,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  planButtonCopy: { flex: 1, gap: 4 },
+  planBillingText: { color: 'rgba(255,255,255,0.82)', fontSize: 11 },
+  planPriceText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
   secondaryButton: {
     minHeight: 48,
     borderWidth: 1,
