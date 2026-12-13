@@ -39,6 +39,9 @@
       "eas": {
         "projectId": "5b51f213-7979-4e27-af7d-b4a9299e548e"
       }
-    }
+    },
+    "plugins": [
+      "expo-video"
+    ]
   }
 }

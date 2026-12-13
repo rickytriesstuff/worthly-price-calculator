@@ -5,6 +5,7 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import type { ImageResult } from 'expo-image-manipulator';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import { useEffect, useRef, useState } from 'react';
 import {
   Animated,
@@ -65,6 +66,26 @@ const FREE_HISTORY_LIMIT = 10;
 const MAX_RETAINED_SCAN_PHOTOS = 10;
 const HISTORY_PAGE_SIZE = 10;
 const FREE_SCANS_PER_DAY = 3;
+const HOME_SHOWCASE = [
+  {
+    source: require('./assets/showcase-gaming-setup.mp4'),
+    title: 'Gaming setup',
+    price: 12_000,
+    suffix: '',
+  },
+  {
+    source: require('./assets/showcase-porsche.mp4'),
+    title: 'Porsche',
+    price: 225_000,
+    suffix: '',
+  },
+  {
+    source: require('./assets/showcase-pokemon-cards.mp4'),
+    title: 'Pokémon cards',
+    price: 500,
+    suffix: '+',
+  },
+] as const;
 const AI_VALUATION_DISCLAIMER =
   'Valuations are AI-generated estimates for informational purposes only and do not constitute formal appraisals.';
 const SCAN_STEPS = [
@@ -180,6 +201,8 @@ export default function App() {
   const [activeScreen, setActiveScreen] = useState<'scanner' | 'history'>('scanner');
   const [welcomeVisible, setWelcomeVisible] = useState(false);
   const [scanStep, setScanStep] = useState(0);
+  const [showcaseIndex, setShowcaseIndex] = useState(0);
+  const [showcasePlaybackError, setShowcasePlaybackError] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [historyMessage, setHistoryMessage] = useState<string | null>(null);
   const [ratesMessage, setRatesMessage] = useState<string | null>(null);
@@ -194,6 +217,14 @@ export default function App() {
   const [currencyPickerVisible, setCurrencyPickerVisible] = useState(false);
   const [currencySearch, setCurrencySearch] = useState('');
   const scanLock = useRef(false);
+  const showcaseIndexRef = useRef(0);
+  const showcaseActiveRef = useRef(false);
+  const showcasePlayer = useVideoPlayer(HOME_SHOWCASE[0].source, (player) => {
+    player.muted = true;
+    player.volume = 0;
+    player.loop = false;
+    player.keepScreenOnWhilePlaying = false;
+  });
   const [scanLine] = useState(() => new Animated.Value(0));
   const [scanPulse] = useState(() => new Animated.Value(0));
   const [demoScanProgress] = useState(() => new Animated.Value(0));
@@ -210,6 +241,25 @@ export default function App() {
   } = useRevenueCat();
   const hasPaidEntitlement = Boolean(customerInfo?.entitlements.active[WORTHLY_PRO_ENTITLEMENT]);
   const isPro = hasPaidEntitlement;
+  const showcaseItem = HOME_SHOWCASE[showcaseIndex];
+  const convertedShowcasePrice = convertPrice(showcaseItem.price, 'USD', currency, rates);
+  const showcasePrice = `${
+    convertedShowcasePrice === null
+      ? formatPrice(showcaseItem.price, 'USD')
+      : new Intl.NumberFormat('en-US', {
+          style: 'currency',
+          currency,
+          maximumFractionDigits: 0,
+        }).format(convertedShowcasePrice)
+  }${showcaseItem.suffix}`;
+  const isShowcaseActive =
+    storageReady &&
+    activeScreen === 'scanner' &&
+    !currentScan &&
+    !isAnalyzing &&
+    !welcomeVisible &&
+    !settingsVisible &&
+    !currencyPickerVisible;
   const scansUsedToday = dailyUsage.date === today ? dailyUsage.count : 0;
   const scansRemaining = Math.max(0, FREE_SCANS_PER_DAY - scansUsedToday);
   const visibleHistory = isPro
@@ -467,7 +517,56 @@ export default function App() {
   }, [isAnalyzing, scanLine, scanPulse]);
 
   useEffect(() => {
-    if (activeScreen !== 'scanner' || currentScan || isAnalyzing) return undefined;
+    const statusSubscription = showcasePlayer.addListener(
+      'statusChange',
+      ({ status, error }) => {
+        if (status === 'error') {
+          setShowcasePlaybackError(error?.message ?? 'The sample preview could not be played.');
+        } else if (status === 'readyToPlay') {
+          setShowcasePlaybackError(null);
+        }
+      },
+    );
+    const endSubscription = showcasePlayer.addListener('playToEnd', () => {
+      const nextIndex = (showcaseIndexRef.current + 1) % HOME_SHOWCASE.length;
+      showcaseIndexRef.current = nextIndex;
+      setShowcaseIndex(nextIndex);
+      void showcasePlayer
+        .replaceAsync(HOME_SHOWCASE[nextIndex].source)
+        .then(() => {
+          setShowcasePlaybackError(null);
+          if (showcaseActiveRef.current) showcasePlayer.play();
+        })
+        .catch((error: unknown) => {
+          setShowcasePlaybackError(
+            error instanceof Error ? error.message : 'The next sample preview could not be loaded.',
+          );
+        });
+    });
+    return () => {
+      statusSubscription.remove();
+      endSubscription.remove();
+    };
+  }, [showcasePlayer]);
+
+  useEffect(() => {
+    showcaseActiveRef.current = isShowcaseActive;
+    if (isShowcaseActive) showcasePlayer.play();
+    else showcasePlayer.pause();
+  }, [isShowcaseActive, showcasePlayer]);
+
+  useEffect(() => {
+    if (
+      !storageReady ||
+      activeScreen !== 'scanner' ||
+      currentScan ||
+      isAnalyzing ||
+      welcomeVisible ||
+      settingsVisible ||
+      currencyPickerVisible
+    ) {
+      return undefined;
+    }
     demoScanProgress.setValue(0);
     const animation = Animated.loop(
       Animated.sequence([
@@ -487,7 +586,16 @@ export default function App() {
     );
     animation.start();
     return () => animation.stop();
-  }, [activeScreen, currentScan, demoScanProgress, isAnalyzing]);
+  }, [
+    activeScreen,
+    currentScan,
+    currencyPickerVisible,
+    demoScanProgress,
+    isAnalyzing,
+    settingsVisible,
+    storageReady,
+    welcomeVisible,
+  ]);
 
   useEffect(() => {
     if (!storageReady || dailyUsage.date === today) return;
@@ -1237,25 +1345,30 @@ export default function App() {
               ) : null}
               <Text style={styles.demoEyebrow}>FROM PHOTO TO VALUE</Text>
               <View
-                accessibilityLabel="Animated scan preview: Worthly identifies a vintage camera and estimates new and used prices."
+                accessible
+                accessibilityLabel={`Sample scan preview: ${showcaseItem.title}, price ${showcasePrice}.`}
                 style={styles.demoStage}
               >
                 <View style={styles.demoGlow} />
                 <View style={styles.demoFrame}>
+                  {showcasePlaybackError ? (
+                    <View style={styles.demoVideoError}>
+                      <Text style={styles.demoVideoErrorText}>Preview unavailable</Text>
+                    </View>
+                  ) : (
+                    <VideoView
+                      contentFit="contain"
+                      nativeControls={false}
+                      player={showcasePlayer}
+                      style={StyleSheet.absoluteFill}
+                      surfaceType="textureView"
+                    />
+                  )}
+                  <View pointerEvents="none" style={styles.demoVideoTint} />
                   <View style={[styles.viewfinderCorner, styles.cornerTopLeft]} />
                   <View style={[styles.viewfinderCorner, styles.cornerTopRight]} />
                   <View style={[styles.viewfinderCorner, styles.cornerBottomLeft]} />
                   <View style={[styles.viewfinderCorner, styles.cornerBottomRight]} />
-                  <View style={styles.demoCamera}>
-                    <View style={styles.demoCameraTop} />
-                    <View style={styles.demoCameraBody}>
-                      <View style={styles.demoFlash} />
-                      <View style={styles.demoLensOuter}>
-                        <View style={styles.demoLensInner} />
-                      </View>
-                      <View style={styles.demoShutter} />
-                    </View>
-                  </View>
                   <Animated.View
                     pointerEvents="none"
                     style={[
@@ -1265,7 +1378,7 @@ export default function App() {
                           {
                             translateY: demoScanProgress.interpolate({
                               inputRange: [0, 1],
-                              outputRange: [-84, 84],
+                              outputRange: [-106, 106],
                             }),
                           },
                         ],
@@ -1287,7 +1400,7 @@ export default function App() {
                   ]}
                 >
                   <View style={styles.liveDot} />
-                  <Text style={styles.demoIdentifyText}>VINTAGE CAMERA</Text>
+                  <Text style={styles.demoIdentifyText}>SAMPLE SCAN</Text>
                 </Animated.View>
                 <Animated.View
                   style={[
@@ -1304,14 +1417,10 @@ export default function App() {
                     },
                   ]}
                 >
+                  <Text style={styles.demoPriceLabel}>PRICE REFERENCE</Text>
                   <View style={styles.demoPriceRow}>
-                    <Text style={styles.demoPriceLabel}>BRAND NEW</Text>
-                    <Text style={styles.demoPrice}>$249</Text>
-                  </View>
-                  <View style={styles.demoPriceDivider} />
-                  <View style={styles.demoPriceRow}>
-                    <Text style={styles.demoPriceLabel}>USED</Text>
-                    <Text style={styles.demoPrice}>$160–$190</Text>
+                    <Text numberOfLines={1} style={styles.demoProductName}>{showcaseItem.title}</Text>
+                    <Text numberOfLines={1} style={styles.demoPrice}>{showcasePrice}</Text>
                   </View>
                 </Animated.View>
               </View>
@@ -1887,29 +1996,25 @@ const styles = StyleSheet.create({
   scanProgressFill: { height: '100%', minWidth: 6, borderRadius: 4, backgroundColor: '#10B981' },
   upgradePill: { backgroundColor: '#0F3928', paddingVertical: 10, paddingHorizontal: 13, borderRadius: 20, borderWidth: 1, borderColor: '#176844' },
   demoEyebrow: { color: '#73B392', fontSize: 9, fontWeight: '900', letterSpacing: 1.8, textAlign: 'center', marginTop: 18 },
-  demoStage: { height: 270, marginTop: 1, marginBottom: 4, alignItems: 'center', justifyContent: 'center', overflow: 'visible' },
-  demoGlow: { position: 'absolute', width: 218, height: 218, borderRadius: 109, backgroundColor: 'rgba(16,185,129,0.06)' },
-  demoFrame: { width: 214, height: 202, borderRadius: 30, backgroundColor: '#0B1A13', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#1C4E37', overflow: 'hidden' },
+  demoStage: { height: 284, marginTop: 1, marginBottom: 4, alignItems: 'center', justifyContent: 'center', overflow: 'visible' },
+  demoGlow: { position: 'absolute', width: 240, height: 240, borderRadius: 120, backgroundColor: 'rgba(16,185,129,0.06)' },
+  demoFrame: { width: 184, height: 254, borderRadius: 26, backgroundColor: '#0B1A13', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#1C4E37', overflow: 'hidden' },
+  demoVideoTint: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(6,13,10,0.12)' },
+  demoVideoError: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center', backgroundColor: '#0B1A13' },
+  demoVideoErrorText: { color: '#9BB8A8', fontSize: 11, fontWeight: '700' },
   viewfinderCorner: { position: 'absolute', width: 28, height: 28, borderColor: '#34D399' },
   cornerTopLeft: { top: -1, left: -1, borderTopWidth: 3, borderLeftWidth: 3, borderTopLeftRadius: 13 },
   cornerTopRight: { top: -1, right: -1, borderTopWidth: 3, borderRightWidth: 3, borderTopRightRadius: 13 },
   cornerBottomLeft: { bottom: -1, left: -1, borderBottomWidth: 3, borderLeftWidth: 3, borderBottomLeftRadius: 13 },
   cornerBottomRight: { bottom: -1, right: -1, borderBottomWidth: 3, borderRightWidth: 3, borderBottomRightRadius: 13 },
-  demoCamera: { width: 112, height: 75, alignItems: 'center', justifyContent: 'center', zIndex: 1 },
-  demoCameraTop: { position: 'absolute', width: 40, height: 13, top: -5, left: 18, borderTopLeftRadius: 7, borderTopRightRadius: 7, backgroundColor: '#244C36', borderWidth: 1, borderColor: '#37674C' },
-  demoCameraBody: { width: 112, height: 68, borderRadius: 16, backgroundColor: '#193326', borderWidth: 1, borderColor: '#37674C', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-evenly' },
-  demoFlash: { width: 9, height: 9, borderRadius: 3, backgroundColor: '#B1F7D0', borderWidth: 2, borderColor: '#74C99A' },
-  demoLensOuter: { width: 45, height: 45, borderRadius: 23, alignItems: 'center', justifyContent: 'center', backgroundColor: '#10251B', borderWidth: 5, borderColor: '#2A7250' },
-  demoLensInner: { width: 24, height: 24, borderRadius: 12, backgroundColor: '#164632', borderWidth: 2, borderColor: '#53D998' },
-  demoShutter: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#81D8A8' },
-  demoBeamTrack: { position: 'absolute', left: 10, right: 10, top: 100, height: 1, zIndex: 2 },
+  demoBeamTrack: { position: 'absolute', left: 10, right: 10, top: 126, height: 1, zIndex: 2 },
   demoBeam: { height: 2, backgroundColor: '#63FFC1', shadowColor: '#10B981', shadowOpacity: 0.95, shadowRadius: 12, elevation: 5 },
-  demoIdentify: { position: 'absolute', zIndex: 3, top: 17, left: 0, flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#254A38' },
+  demoIdentify: { position: 'absolute', zIndex: 3, top: 14, left: 0, flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#254A38' },
   demoIdentifyText: { color: '#D5F6E4', fontSize: 8, fontWeight: '900', letterSpacing: 0.7 },
-  demoValueCard: { position: 'absolute', zIndex: 3, right: 0, bottom: 5, width: 178, paddingHorizontal: 13, paddingVertical: 10, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#286546', shadowColor: '#10B981', shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
-  demoPriceRow: { minHeight: 26, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  demoPriceDivider: { height: StyleSheet.hairlineWidth, backgroundColor: '#315641' },
-  demoPriceLabel: { color: '#87B59A', fontSize: 8, fontWeight: '900', letterSpacing: 0.8 },
+  demoValueCard: { position: 'absolute', zIndex: 3, right: 0, bottom: 5, width: 220, paddingHorizontal: 13, paddingVertical: 10, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#286546', shadowColor: '#10B981', shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
+  demoPriceRow: { minHeight: 27, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  demoPriceLabel: { color: '#87B59A', fontSize: 8, fontWeight: '900', letterSpacing: 0.8, marginBottom: 3 },
+  demoProductName: { flex: 1, color: '#D5F6E4', fontSize: 11, fontWeight: '700' },
   demoPrice: { color: '#E8FFF1', fontSize: 12, fontWeight: '900' },
   liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#10B981' },
   categoryRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 8, marginBottom: 22 },
