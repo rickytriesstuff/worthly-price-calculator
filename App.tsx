@@ -200,12 +200,6 @@ export default function App() {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [activeScreen, setActiveScreen] = useState<'scanner' | 'history'>('scanner');
-  const [appIsActive, setAppIsActive] = useState(() => {
-    if (typeof document !== 'undefined') {
-      return document.visibilityState === 'visible' && document.hasFocus();
-    }
-    return AppState.currentState === null || AppState.currentState === 'active';
-  });
   const [welcomeVisible, setWelcomeVisible] = useState(false);
   const [scanStep, setScanStep] = useState(0);
   const [showcaseIndex, setShowcaseIndex] = useState(0);
@@ -262,7 +256,6 @@ export default function App() {
         }).format(convertedShowcasePrice)
   }${showcaseItem.suffix}`;
   const isShowcaseActive =
-    appIsActive &&
     activeScreen === 'scanner' &&
     !currentScan &&
     !isAnalyzing &&
@@ -529,25 +522,28 @@ export default function App() {
   useEffect(() => {
     if (typeof document !== 'undefined') {
       const updateVisibility = () => {
-        setAppIsActive(
-          document.visibilityState === 'visible' && document.hasFocus(),
-        );
+        if (document.visibilityState === 'visible' && showcaseActiveRef.current) {
+          showcasePlayer.play();
+        } else {
+          showcasePlayer.pause();
+        }
       };
+      updateVisibility();
       document.addEventListener('visibilitychange', updateVisibility);
-      window.addEventListener('focus', updateVisibility);
-      window.addEventListener('blur', updateVisibility);
       return () => {
         document.removeEventListener('visibilitychange', updateVisibility);
-        window.removeEventListener('focus', updateVisibility);
-        window.removeEventListener('blur', updateVisibility);
       };
     }
 
     const subscription = AppState.addEventListener('change', (state) => {
-      setAppIsActive(state === 'active');
+      if (state === 'active' && showcaseActiveRef.current) {
+        showcasePlayer.play();
+      } else {
+        showcasePlayer.pause();
+      }
     });
     return () => subscription.remove();
-  }, []);
+  }, [showcasePlayer]);
 
   useEffect(() => {
     const statusSubscription = showcasePlayer.addListener(
@@ -557,6 +553,7 @@ export default function App() {
           setShowcasePlaybackError(error?.message ?? 'The sample preview could not be played.');
         } else if (status === 'readyToPlay') {
           setShowcasePlaybackError(null);
+          if (showcaseActiveRef.current) showcasePlayer.play();
         }
       },
     );
@@ -1404,6 +1401,7 @@ export default function App() {
                     <VideoView
                       contentFit="contain"
                       nativeControls={false}
+                      onLayout={() => showcasePlayer.play()}
                       player={showcasePlayer}
                       style={StyleSheet.absoluteFill}
                       surfaceType="textureView"
