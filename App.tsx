@@ -8,6 +8,7 @@ import type { ImageResult } from 'expo-image-manipulator';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { useEffect, useRef, useState } from 'react';
 import {
+  AppState,
   Animated,
   Alert,
   Easing,
@@ -199,6 +200,12 @@ export default function App() {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [activeScreen, setActiveScreen] = useState<'scanner' | 'history'>('scanner');
+  const [appIsActive, setAppIsActive] = useState(() => {
+    if (typeof document !== 'undefined') {
+      return document.visibilityState === 'visible' && document.hasFocus();
+    }
+    return AppState.currentState === null || AppState.currentState === 'active';
+  });
   const [welcomeVisible, setWelcomeVisible] = useState(false);
   const [scanStep, setScanStep] = useState(0);
   const [showcaseIndex, setShowcaseIndex] = useState(0);
@@ -219,11 +226,13 @@ export default function App() {
   const scanLock = useRef(false);
   const showcaseIndexRef = useRef(0);
   const showcaseActiveRef = useRef(false);
+  const showcaseTransitionRef = useRef(false);
   const showcasePlayer = useVideoPlayer(HOME_SHOWCASE[0].source, (player) => {
     player.muted = true;
     player.volume = 0;
     player.loop = false;
     player.keepScreenOnWhilePlaying = false;
+    player.play();
   });
   const [scanLine] = useState(() => new Animated.Value(0));
   const [scanPulse] = useState(() => new Animated.Value(0));
@@ -253,13 +262,14 @@ export default function App() {
         }).format(convertedShowcasePrice)
   }${showcaseItem.suffix}`;
   const isShowcaseActive =
-    storageReady &&
+    appIsActive &&
     activeScreen === 'scanner' &&
     !currentScan &&
     !isAnalyzing &&
     !welcomeVisible &&
     !settingsVisible &&
-    !currencyPickerVisible;
+    !currencyPickerVisible &&
+    !showcasePlaybackError;
   const scansUsedToday = dailyUsage.date === today ? dailyUsage.count : 0;
   const scansRemaining = Math.max(0, FREE_SCANS_PER_DAY - scansUsedToday);
   const visibleHistory = isPro
@@ -517,6 +527,29 @@ export default function App() {
   }, [isAnalyzing, scanLine, scanPulse]);
 
   useEffect(() => {
+    if (typeof document !== 'undefined') {
+      const updateVisibility = () => {
+        setAppIsActive(
+          document.visibilityState === 'visible' && document.hasFocus(),
+        );
+      };
+      document.addEventListener('visibilitychange', updateVisibility);
+      window.addEventListener('focus', updateVisibility);
+      window.addEventListener('blur', updateVisibility);
+      return () => {
+        document.removeEventListener('visibilitychange', updateVisibility);
+        window.removeEventListener('focus', updateVisibility);
+        window.removeEventListener('blur', updateVisibility);
+      };
+    }
+
+    const subscription = AppState.addEventListener('change', (state) => {
+      setAppIsActive(state === 'active');
+    });
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
     const statusSubscription = showcasePlayer.addListener(
       'statusChange',
       ({ status, error }) => {
@@ -528,16 +561,21 @@ export default function App() {
       },
     );
     const endSubscription = showcasePlayer.addListener('playToEnd', () => {
+      if (showcaseTransitionRef.current) return;
+      showcaseTransitionRef.current = true;
       const nextIndex = (showcaseIndexRef.current + 1) % HOME_SHOWCASE.length;
       showcaseIndexRef.current = nextIndex;
-      setShowcaseIndex(nextIndex);
       void showcasePlayer
         .replaceAsync(HOME_SHOWCASE[nextIndex].source)
         .then(() => {
+          setShowcaseIndex(nextIndex);
           setShowcasePlaybackError(null);
+          showcaseTransitionRef.current = false;
           if (showcaseActiveRef.current) showcasePlayer.play();
         })
         .catch((error: unknown) => {
+          setShowcaseIndex(nextIndex);
+          showcaseTransitionRef.current = false;
           setShowcasePlaybackError(
             error instanceof Error ? error.message : 'The next sample preview could not be loaded.',
           );
@@ -563,7 +601,8 @@ export default function App() {
       isAnalyzing ||
       welcomeVisible ||
       settingsVisible ||
-      currencyPickerVisible
+      currencyPickerVisible ||
+      showcasePlaybackError
     ) {
       return undefined;
     }
@@ -592,6 +631,7 @@ export default function App() {
     currencyPickerVisible,
     demoScanProgress,
     isAnalyzing,
+    showcasePlaybackError,
     settingsVisible,
     storageReady,
     welcomeVisible,
@@ -621,6 +661,11 @@ export default function App() {
     const result = await requestItemValuation(base64, mimeType);
     if (!isEstimate(result, 'USD')) {
       throw new Error('The AI estimate did not match the required format. Please try again.');
+    }
+    if (result.newRetailPrice === undefined) {
+      throw new Error(
+        'The valuation service did not return a brand-new retail estimate. Please try again after the service updates.',
+      );
     }
     return result;
   }
@@ -1161,7 +1206,7 @@ export default function App() {
                         <Text style={[styles.eyebrow, { color: colors.muted }]}>BRAND-NEW RETAIL ESTIMATE</Text>
                         <Text style={[styles.newRetailPrice, { color: colors.accent }]}>
                           {currentScan.newRetailPrice === undefined
-                            ? 'Not returned by the valuation service yet'
+                            ? 'Unavailable for this saved scan'
                             : displayPrice(currentScan.newRetailPrice, currentScan.currency)}
                         </Text>
                       </View>
@@ -1364,7 +1409,6 @@ export default function App() {
                       surfaceType="textureView"
                     />
                   )}
-                  <View pointerEvents="none" style={styles.demoVideoTint} />
                   <View style={[styles.viewfinderCorner, styles.cornerTopLeft]} />
                   <View style={[styles.viewfinderCorner, styles.cornerTopRight]} />
                   <View style={[styles.viewfinderCorner, styles.cornerBottomLeft]} />
@@ -1378,7 +1422,7 @@ export default function App() {
                           {
                             translateY: demoScanProgress.interpolate({
                               inputRange: [0, 1],
-                              outputRange: [-106, 106],
+                              outputRange: [-145, 145],
                             }),
                           },
                         ],
@@ -1390,21 +1434,7 @@ export default function App() {
                 </View>
                 <Animated.View
                   style={[
-                    styles.demoIdentify,
-                    {
-                      opacity: demoScanProgress.interpolate({
-                        inputRange: [0, 0.45, 0.75, 1],
-                        outputRange: [0.8, 0.9, 1, 1],
-                      }),
-                    },
-                  ]}
-                >
-                  <View style={styles.liveDot} />
-                  <Text style={styles.demoIdentifyText}>SAMPLE SCAN</Text>
-                </Animated.View>
-                <Animated.View
-                  style={[
-                    styles.demoValueCard,
+                    styles.demoValueColumn,
                     {
                       transform: [
                         {
@@ -1417,10 +1447,18 @@ export default function App() {
                     },
                   ]}
                 >
-                  <Text style={styles.demoPriceLabel}>PRICE REFERENCE</Text>
-                  <View style={styles.demoPriceRow}>
-                    <Text numberOfLines={1} style={styles.demoProductName}>{showcaseItem.title}</Text>
-                    <Text numberOfLines={1} style={styles.demoPrice}>{showcasePrice}</Text>
+                  <View style={styles.demoIdentify}>
+                    <View style={styles.liveDot} />
+                    <Text style={styles.demoIdentifyText}>SAMPLE SCAN</Text>
+                  </View>
+                  <View style={styles.demoValueCard}>
+                    <Text style={styles.demoPriceLabel}>PRICE REFERENCE</Text>
+                    <Text numberOfLines={2} style={styles.demoProductName}>
+                      {showcaseItem.title}
+                    </Text>
+                    <Text adjustsFontSizeToFit minimumFontScale={0.75} numberOfLines={1} style={styles.demoPrice}>
+                      {showcasePrice}
+                    </Text>
                   </View>
                 </Animated.View>
               </View>
@@ -1996,10 +2034,9 @@ const styles = StyleSheet.create({
   scanProgressFill: { height: '100%', minWidth: 6, borderRadius: 4, backgroundColor: '#10B981' },
   upgradePill: { backgroundColor: '#0F3928', paddingVertical: 10, paddingHorizontal: 13, borderRadius: 20, borderWidth: 1, borderColor: '#176844' },
   demoEyebrow: { color: '#73B392', fontSize: 9, fontWeight: '900', letterSpacing: 1.8, textAlign: 'center', marginTop: 18 },
-  demoStage: { height: 284, marginTop: 1, marginBottom: 4, alignItems: 'center', justifyContent: 'center', overflow: 'visible' },
-  demoGlow: { position: 'absolute', width: 240, height: 240, borderRadius: 120, backgroundColor: 'rgba(16,185,129,0.06)' },
-  demoFrame: { width: 184, height: 254, borderRadius: 26, backgroundColor: '#0B1A13', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#1C4E37', overflow: 'hidden' },
-  demoVideoTint: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(6,13,10,0.12)' },
+  demoStage: { width: '100%', height: 360, marginTop: 1, marginBottom: 4, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 12, overflow: 'visible' },
+  demoGlow: { position: 'absolute', width: 280, height: 280, borderRadius: 140, backgroundColor: 'rgba(16,185,129,0.06)' },
+  demoFrame: { width: '56%', maxWidth: 224, height: 330, borderRadius: 26, backgroundColor: '#0B1A13', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#1C4E37', overflow: 'hidden' },
   demoVideoError: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center', backgroundColor: '#0B1A13' },
   demoVideoErrorText: { color: '#9BB8A8', fontSize: 11, fontWeight: '700' },
   viewfinderCorner: { position: 'absolute', width: 28, height: 28, borderColor: '#34D399' },
@@ -2007,15 +2044,15 @@ const styles = StyleSheet.create({
   cornerTopRight: { top: -1, right: -1, borderTopWidth: 3, borderRightWidth: 3, borderTopRightRadius: 13 },
   cornerBottomLeft: { bottom: -1, left: -1, borderBottomWidth: 3, borderLeftWidth: 3, borderBottomLeftRadius: 13 },
   cornerBottomRight: { bottom: -1, right: -1, borderBottomWidth: 3, borderRightWidth: 3, borderBottomRightRadius: 13 },
-  demoBeamTrack: { position: 'absolute', left: 10, right: 10, top: 126, height: 1, zIndex: 2 },
+  demoBeamTrack: { position: 'absolute', left: 10, right: 10, top: 164, height: 1, zIndex: 2 },
   demoBeam: { height: 2, backgroundColor: '#63FFC1', shadowColor: '#10B981', shadowOpacity: 0.95, shadowRadius: 12, elevation: 5 },
-  demoIdentify: { position: 'absolute', zIndex: 3, top: 14, left: 0, flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#254A38' },
+  demoValueColumn: { width: '39%', maxWidth: 180, gap: 12, justifyContent: 'center' },
+  demoIdentify: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#254A38' },
   demoIdentifyText: { color: '#D5F6E4', fontSize: 8, fontWeight: '900', letterSpacing: 0.7 },
-  demoValueCard: { position: 'absolute', zIndex: 3, right: 0, bottom: 5, width: 220, paddingHorizontal: 13, paddingVertical: 10, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#286546', shadowColor: '#10B981', shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
-  demoPriceRow: { minHeight: 27, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  demoPriceLabel: { color: '#87B59A', fontSize: 8, fontWeight: '900', letterSpacing: 0.8, marginBottom: 3 },
-  demoProductName: { flex: 1, color: '#D5F6E4', fontSize: 11, fontWeight: '700' },
-  demoPrice: { color: '#E8FFF1', fontSize: 12, fontWeight: '900' },
+  demoValueCard: { width: '100%', minHeight: 116, justifyContent: 'center', paddingHorizontal: 12, paddingVertical: 12, borderRadius: 15, backgroundColor: '#12261D', borderWidth: 1, borderColor: '#286546', shadowColor: '#10B981', shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
+  demoPriceLabel: { color: '#87B59A', fontSize: 8, fontWeight: '900', letterSpacing: 0.8, marginBottom: 7 },
+  demoProductName: { color: '#D5F6E4', fontSize: 12, fontWeight: '700', marginBottom: 7 },
+  demoPrice: { color: '#E8FFF1', fontSize: 15, fontWeight: '900' },
   liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#10B981' },
   categoryRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 8, marginBottom: 22 },
   categoryPill: { borderWidth: 1, borderColor: '#244234', backgroundColor: '#0B1A13', borderRadius: 18, paddingHorizontal: 11, paddingVertical: 8 },
