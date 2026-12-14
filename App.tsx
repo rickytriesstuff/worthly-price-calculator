@@ -67,6 +67,7 @@ const FREE_HISTORY_LIMIT = 10;
 const MAX_RETAINED_SCAN_PHOTOS = 10;
 const HISTORY_PAGE_SIZE = 10;
 const FREE_SCANS_PER_DAY = 3;
+const FREE_SCAN_LIMIT_MESSAGE = `You have used all ${FREE_SCANS_PER_DAY} free scans for today. Upgrade to Worthly Pro or try again after your scans reset at midnight local time.`;
 const HOME_SHOWCASE = [
   {
     source: require('./assets/showcase-gaming-setup.mp4'),
@@ -668,6 +669,7 @@ export default function App() {
   }
 
   async function requireProAccess(): Promise<boolean> {
+    if (process.env.EXPO_OS === 'web') return false;
     if (!revenueCatConfigured) {
       Alert.alert(
         'Paywall unavailable',
@@ -686,6 +688,23 @@ export default function App() {
         error instanceof Error ? error.message : 'Please try again later.',
       );
       return false;
+    }
+  }
+
+  async function resetDailyScanUsageForTesting() {
+    if (!__DEV__) return;
+    const resetUsage = { date: getLocalDateKey(), count: 0 };
+    try {
+      await AsyncStorage.setItem(SCAN_USAGE_KEY, JSON.stringify(resetUsage));
+      setDailyUsage(resetUsage);
+      setUsageMessage(null);
+      setErrorMessage(null);
+    } catch (error) {
+      setUsageMessage(
+        error instanceof Error
+          ? `Couldn't reset the test scan count: ${error.message}`
+          : "Couldn't reset the test scan count.",
+      );
     }
   }
 
@@ -711,7 +730,10 @@ export default function App() {
           throw new Error('Checking your Worthly Pro access. Please try again in a moment.');
         }
         hasProAccess = await requireProAccess();
-        if (!hasProAccess) return;
+        if (!hasProAccess) {
+          setErrorMessage(FREE_SCAN_LIMIT_MESSAGE);
+          return;
+        }
       }
 
       if (source === 'camera' && process.env.EXPO_OS !== 'web') {
@@ -754,6 +776,7 @@ export default function App() {
         if (!hasProAccess) {
           setCurrentScan(null);
           setSelectedImage(null);
+          setErrorMessage(FREE_SCAN_LIMIT_MESSAGE);
           return;
         }
       }
@@ -862,6 +885,10 @@ export default function App() {
   }
 
   async function presentRevenueCatPaywall() {
+    if (process.env.EXPO_OS === 'web') {
+      setErrorMessage('Worthly Pro purchases are available in the Android app, not the web preview.');
+      return;
+    }
     if (!revenueCatConfigured) {
       Alert.alert('Paywall unavailable', revenueCatError ?? 'RevenueCat is not configured for this build.');
       return;
@@ -1364,6 +1391,22 @@ export default function App() {
                   </Pressable>
                 ) : null}
               </View>
+              {!isPro && scansRemaining === 0 ? (
+                <Text style={[styles.inlineNote, { color: colors.muted }]}>
+                  {FREE_SCAN_LIMIT_MESSAGE}
+                </Text>
+              ) : null}
+              {__DEV__ && !isPro && scansRemaining === 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void resetDailyScanUsageForTesting()}
+                  style={[styles.settingsAction, { borderColor: colors.border, marginTop: 8 }]}
+                >
+                  <Text style={[styles.settingsActionText, { color: colors.accent }]}>
+                    Developer test: Reset today&apos;s free scans
+                  </Text>
+                </Pressable>
+              ) : null}
               {!isPro && scansRemaining === 0 ? (
                 <Pressable
                   accessibilityRole="button"
